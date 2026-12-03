@@ -1629,6 +1629,98 @@ class TestTrainTestRegimes(unittest.TestCase):
         self.assertEqual(result['metadata']['period_breakpoints'], [])
         self.assertEqual(result['period_metrics']['period_id'].tolist(), ['all'])
 
+    def test_tri_comparaison_par_metric_personnalise_et_taille_figure(self):
+        dates = pd.bdate_range('2020-01-02', '2021-12-31')
+        base_perf = pd.DataFrame({
+            'Top': 100.0 * (1.0003 ** np.arange(len(dates))),
+            'Worst': 100.0 * (0.9999 ** np.arange(len(dates))),
+            'Bench': 100.0 * (1.0002 ** np.arange(len(dates))),
+        }, index=dates)
+        batch = {
+            'screen': pd.DataFrame(),
+            'results': {
+                'Signal_A': {
+                    'figure': None,
+                    'metadata': {'test_name': 'Signal_A', 'metric': 'Signal_A'},
+                    'performance': base_perf,
+                    'robust_score': 0.9,
+                    'top_annualized_return': 0.08,
+                    'bench_annualized_return': 0.06,
+                    'top_information_ratio': 0.4,
+                    'top_max_drawdown': 0.25,
+                },
+                'Signal_B': {
+                    'figure': None,
+                    'metadata': {'test_name': 'Signal_B', 'metric': 'Signal_B'},
+                    'performance': base_perf * 1.01,
+                    'robust_score': 0.2,
+                    'top_annualized_return': 0.12,
+                    'bench_annualized_return': 0.06,
+                    'top_information_ratio': 1.1,
+                    'top_max_drawdown': 0.10,
+                },
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            comp_ir, figs_ir = func.export_and_plot_comparisons(
+                batch=batch,
+                label='TRAIN',
+                export_root=tmp_dir,
+                export_name='SORT_TEST',
+                period_breakpoints=[],
+                max_tests=1,
+                sort_by='top_information_ratio',
+                ascending=False,
+                width=920,
+                height=540,
+                show_plot=False,
+            )
+            comp_dd, _ = func.export_and_plot_comparisons(
+                batch=batch,
+                label='TRAIN_DD',
+                export_root=tmp_dir,
+                export_name='SORT_TEST',
+                period_breakpoints=[],
+                max_tests=1,
+                sort_by='top_max_drawdown',
+                ascending=True,
+                show_plot=False,
+            )
+
+        selected_ir = func.extract_comparison_candidates(
+            comp_ir['total'], valid_columns=['Signal_A', 'Signal_B'],
+        )
+        selected_dd = func.extract_comparison_candidates(
+            comp_dd['total'], valid_columns=['Signal_A', 'Signal_B'],
+        )
+        self.assertEqual(selected_ir, ['Signal_B'])
+        self.assertEqual(selected_dd, ['Signal_B'])
+        self.assertEqual(figs_ir['total'].layout.width, 920)
+        self.assertEqual(figs_ir['total'].layout.height, 540)
+
+        with self.assertRaises(KeyError):
+            func.prepare_performance_comparisons_by_period(
+                results={'incremental': batch},
+                sort_by='metric_inexistant',
+            )
+
+    def test_missingness_plot_applique_width_et_height(self):
+        screen = pd.DataFrame({
+            'Date': pd.to_datetime(['2024-01-31', '2024-02-29']),
+            f'Weight in {func.DEFAULT_BENCHMARK}': [1.0, 1.0],
+            'Signal_X': [1.0, 2.0],
+        })
+        result = func.plot_variable_missingness(
+            screen=screen,
+            variables=['Signal_X'],
+            show_plot=False,
+            width=880,
+            height=480,
+        )
+        self.assertEqual(result['figure'].layout.width, 880)
+        self.assertEqual(result['figure'].layout.height, 480)
+
 
 if __name__ == '__main__':
     unittest.main()

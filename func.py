@@ -50,6 +50,10 @@ CLASSIC_METRIC_COLUMNS = tuple(
 )
 # Ruptures de régimes par défaut : 2010 (post-crise), 2019 (pré-COVID) et 2022 (régime inflationniste).
 RECOMMENDED_PERIOD_BREAKPOINTS = [2010, 2019, 2022]
+DEFAULT_MISSINGNESS_PLOT_WIDTH = 1050
+DEFAULT_MISSINGNESS_PLOT_HEIGHT = 600
+DEFAULT_COMPARISON_PLOT_WIDTH = 1100
+DEFAULT_COMPARISON_PLOT_HEIGHT = 700
 
 
 def _parse_breakpoint_year(value):
@@ -327,7 +331,9 @@ def assess_variable_missingness(screen, families=None, variables=None,
 
 def plot_variable_missingness(screen, families=None, variables=None,
                               threshold=None, date_col='Date', title=None,
-                              show_plot=True, bench=DEFAULT_BENCHMARK):
+                              show_plot=True, bench=DEFAULT_BENCHMARK,
+                              width=DEFAULT_MISSINGNESS_PLOT_WIDTH,
+                              height=DEFAULT_MISSINGNESS_PLOT_HEIGHT):
     """Trace les données manquantes par date et retourne la liste filtrée."""
     assessment = assess_variable_missingness(
         screen=screen,
@@ -370,10 +376,11 @@ def plot_variable_missingness(screen, families=None, variables=None,
             )
             title = f'{title} | {family_label}'
         title = f'{title} | Univers : {bench}'
+    right_margin = min(360, max(180, int(width * 0.30)))
     figure.update_layout(
         title=title,
-        width=1450,
-        height=900,
+        width=width,
+        height=height,
         template='plotly_white',
         hovermode='x unified',
         legend=dict(
@@ -384,7 +391,7 @@ def plot_variable_missingness(screen, families=None, variables=None,
             font=dict(size=9),
             title=dict(text='Variables', font=dict(size=10)),
         ),
-        margin=dict(r=420, t=90),
+        margin=dict(r=right_margin, t=80),
         xaxis_title='Date',
         yaxis=dict(title='Données manquantes', ticksuffix='%'),
     )
@@ -2037,23 +2044,28 @@ def combine_backtest_performances(results=None, export_dir=None, selections=None
     return combined
 
 
-def _comparison_test_paths(sources, max_tests, scores_by_path=None):
-    """Retient les meilleurs tests pour garder la comparaison graphique lisible."""
+def _comparison_test_paths(sources, max_tests, scores_by_path=None,
+                           sort_by='robust_score', ascending=False):
+    """Retient les meilleurs tests selon le metric choisi pour garder la figure lisible."""
     if max_tests is None:
         return list(sources)
     if not isinstance(max_tests, int) or max_tests < 1:
         raise ValueError('max_tests doit être un entier positif ou None.')
     scores_by_path = scores_by_path or {}
+    direction = 1.0 if ascending else -1.0
 
     def sort_key(item):
         test_path, source = item
-        robust_score = pd.to_numeric(
-            scores_by_path.get(test_path, source.get('robust_score')),
-            errors='coerce',
-        )
+        if test_path in scores_by_path:
+            raw_value = scores_by_path[test_path]
+        elif sort_by == 'robust_score':
+            raw_value = source.get('robust_score')
+        else:
+            raw_value = np.nan
+        score = pd.to_numeric(raw_value, errors='coerce')
         return (
-            pd.isna(robust_score),
-            -float(robust_score) if pd.notna(robust_score) else 0.0,
+            pd.isna(score),
+            direction * float(score) if pd.notna(score) else 0.0,
             test_path,
         )
 
@@ -2062,18 +2074,27 @@ def _comparison_test_paths(sources, max_tests, scores_by_path=None):
     ]
 
 
-def _comparison_scores_by_period(metrics, period_id):
-    """Associe chaque test à son Robust Score pour une période donnée."""
+def _comparison_scores_by_period(metrics, period_id, sort_by='robust_score'):
+    """Associe chaque test à la valeur de ``sort_by`` pour une période donnée."""
     if not isinstance(metrics, pd.DataFrame) or metrics.empty:
         return {}
-    required_columns = {'test_path', 'period_id', 'robust_score'}
-    if not required_columns.issubset(metrics.columns):
+    if not {'test_path', 'period_id'}.issubset(metrics.columns):
         return {}
+    if sort_by not in metrics.columns:
+        numeric_cols = [
+            col for col in metrics.columns
+            if pd.api.types.is_numeric_dtype(metrics[col])
+        ]
+        available = ', '.join(sorted(numeric_cols))
+        raise KeyError(
+            f'Metric de tri introuvable « {sort_by} ». '
+            f'Colonnes numériques disponibles : {available}'
+        )
     period_rows = metrics.loc[
         metrics['period_id'].astype(str).eq(str(period_id)),
-        ['test_path', 'robust_score'],
+        ['test_path', sort_by],
     ].drop_duplicates('test_path', keep='last')
-    return period_rows.set_index('test_path')['robust_score'].to_dict()
+    return period_rows.set_index('test_path')[sort_by].to_dict()
 
 
 def _comparison_metrics(results=None, export_dir=None):
@@ -2189,21 +2210,25 @@ def _comparison_period_definitions(metrics, period_breakpoints=None,
 def build_performance_comparison_definitions(results=None, export_dir=None,
                                              max_tests=8,
                                              include_worst_benchmark_ratio=False,
-                                             period_id='total', metrics=None):
+                                             period_id='total', metrics=None,
+                                             sort_by='robust_score',
+                                             ascending=False):
     """Crée une comparaison lisible des meilleurs tests disponibles.
 
-    Le score de robustesse de ``period_id`` sélectionne au plus ``max_tests``
-    tests. Passez ``None`` pour reproduire une comparaison exhaustive.
+    Le metric ``sort_by`` sur ``period_id`` sélectionne au plus ``max_tests``
+    tests (ordre décroissant par défaut). Passez ``None`` pour tout afficher.
     """
     sources = _collect_performance_sources(results=results, export_dir=export_dir)
     if metrics is None:
         metrics = _comparison_metrics(results=results, export_dir=export_dir)
-    scores_by_path = _comparison_scores_by_period(metrics, period_id)
+    scores_by_path = _comparison_scores_by_period(metrics, period_id, sort_by=sort_by)
     selections = {}
     labels_by_test = {}
     benchmark_selection = None
 
-    for test_path in _comparison_test_paths(sources, max_tests, scores_by_path):
+    for test_path in _comparison_test_paths(
+        sources, max_tests, scores_by_path, sort_by=sort_by, ascending=ascending,
+    ):
         source = sources[test_path]
         performance = source['performance']
         display_path = _performance_display_path(test_path, source)
@@ -2242,7 +2267,8 @@ def build_performance_comparison_definitions(results=None, export_dir=None,
 def prepare_performance_comparison(results=None, export_dir=None, save_path=None,
                                    max_tests=8,
                                    include_worst_benchmark_ratio=False,
-                                   period_id='total', metrics=None):
+                                   period_id='total', metrics=None,
+                                   sort_by='robust_score', ascending=False):
     """Prépare une comparaison graphique limitée aux tests les plus pertinents."""
     selections, ratio_definitions = build_performance_comparison_definitions(
         results=results,
@@ -2251,6 +2277,8 @@ def prepare_performance_comparison(results=None, export_dir=None, save_path=None
         include_worst_benchmark_ratio=include_worst_benchmark_ratio,
         period_id=period_id,
         metrics=metrics,
+        sort_by=sort_by,
+        ascending=ascending,
     )
     performance, composition = combine_backtest_performances(
         results=results,
@@ -2292,7 +2320,9 @@ def _combined_performance_index(sources):
 def prepare_performance_comparisons_by_period(results=None, export_dir=None,
                                                max_tests=8,
                                                include_worst_benchmark_ratio=False,
-                                               period_breakpoints=None):
+                                               period_breakpoints=None,
+                                               sort_by='robust_score',
+                                               ascending=False):
     """Prépare une comparaison indépendante pour la période totale et chaque segment."""
     sources = _collect_performance_sources(results=results, export_dir=export_dir)
     performance_index = _combined_performance_index(sources)
@@ -2311,6 +2341,8 @@ def prepare_performance_comparisons_by_period(results=None, export_dir=None,
             include_worst_benchmark_ratio=include_worst_benchmark_ratio,
             period_id=period['id'],
             metrics=metrics,
+            sort_by=sort_by,
+            ascending=ascending,
         )
         comparison['period'] = period
         comparison['period_definitions'] = periods
@@ -2712,7 +2744,9 @@ def plot_performance_comparison(performance, ratios, benchmark_column='Benchmark
                                 period_breakpoints=None,
                                 show_worst_performance=False,
                                 period_definitions=None,
-                                default_period_id='total'):
+                                default_period_id='total',
+                                width=DEFAULT_COMPARISON_PLOT_WIDTH,
+                                height=DEFAULT_COMPARISON_PLOT_HEIGHT):
     """Trace une comparaison compacte avec un sélecteur de périodes."""
     if benchmark_column not in performance.columns:
         raise KeyError(f'Benchmark « {benchmark_column} » absent des performances.')
@@ -2865,10 +2899,11 @@ def plot_performance_comparison(performance, ratios, benchmark_column='Benchmark
         row=2,
         col=1,
     )
+    right_margin = min(360, max(200, int(width * 0.32)))
     fig.update_layout(
         title=period_title(default_period),
-        width=1400,
-        height=1050,
+        width=width,
+        height=height,
         template='plotly_white',
         hovermode='x unified',
         legend=dict(
@@ -2889,7 +2924,7 @@ def plot_performance_comparison(performance, ratios, benchmark_column='Benchmark
             title=dict(text='Ratios', font=dict(size=10)),
             font=dict(size=9),
         ),
-        margin=dict(r=460, t=100),
+        margin=dict(r=right_margin, t=90),
     )
     if len(periods) > 1:
         period_buttons = []
@@ -2952,7 +2987,7 @@ def plot_performance_comparison(performance, ratios, benchmark_column='Benchmark
                         'xanchor': 'left',
                     },
                 ],
-                margin=dict(r=460, t=145),
+                margin=dict(r=right_margin, t=135),
             )
     if save_path is not None:
         save_path = Path(save_path)
@@ -3390,6 +3425,10 @@ def export_and_plot_comparisons(
     export_name,
     period_breakpoints=None,
     max_tests=8,
+    sort_by='robust_score',
+    ascending=False,
+    width=DEFAULT_COMPARISON_PLOT_WIDTH,
+    height=DEFAULT_COMPARISON_PLOT_HEIGHT,
     export_html=False,
     export_png=False,
     show_plot=True,
@@ -3399,6 +3438,8 @@ def export_and_plot_comparisons(
 
     Les graphiques sont construits directement depuis ``batch`` en mémoire afin
     d'éviter toute pollution par d'anciennes périodes présentes dans un export disque.
+    Le paramètre ``sort_by`` choisit le metric de classement (ex. ``robust_score``,
+    ``active_cagr``, ``top_information_ratio``, ``top_sharpe_ratio``).
     """
     run_export_name = f'{export_name}_{label}'
     batch_results = {batch_key: batch}
@@ -3415,6 +3456,8 @@ def export_and_plot_comparisons(
         results=batch_results,
         max_tests=max_tests,
         period_breakpoints=period_breakpoints,
+        sort_by=sort_by,
+        ascending=ascending,
     )
 
     figures = {}
@@ -3423,12 +3466,14 @@ def export_and_plot_comparisons(
             performance=comparison['performance'],
             ratios=comparison['ratios'],
             benchmark_column='Benchmark',
-            title=f'Comparaison des performances - {label}',
+            title=f'Comparaison des performances - {label} (tri : {sort_by})',
             save_path=None,
             show_plot=show_plot,
             rebase=True,
             show_worst_performance=False,
             period_definitions=comparison['period_definitions'],
             default_period_id=period_id,
+            width=width,
+            height=height,
         )
     return comparisons_by_period, figures
