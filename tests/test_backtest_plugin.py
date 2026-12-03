@@ -1469,5 +1469,166 @@ class TestEquivalenceMoteur(unittest.TestCase):
         self.assertFalse(performance.empty)
 
 
+class TestTrainTestRegimes(unittest.TestCase):
+    """Vérifie le filtrage des breakpoints et l'absence de régimes vides en Train/Test."""
+
+    def test_filtrage_breakpoints_exclut_les_annees_hors_fenetre(self):
+        breakpoints = [2009, 2010, 2019, 2022, 2024]
+
+        # Train (2009-02-03 -> 2021-12-31) : ni 2009 (année de départ) ni 2022/2024 (futurs).
+        train_bp = func.filter_period_breakpoints(
+            breakpoints, start_date='2009-02-03', end_date='2021-12-31',
+        )
+        self.assertEqual(train_bp, [2010, 2019])
+
+        # Test (2022-01-04 -> 2026-09-03) : uniquement les ruptures strictement après 2022.
+        test_bp = func.filter_period_breakpoints(
+            breakpoints, start_date='2022-01-04', end_date='2026-09-03',
+        )
+        self.assertEqual(test_bp, [2024])
+
+        # Accepte aussi des chaînes de dates ou des Timestamps.
+        mixed_bp = func.filter_period_breakpoints(
+            ['2010', pd.Timestamp('2019-06-01'), 2022],
+            start_date='2008-01-01',
+            end_date='2021-12-31',
+        )
+        self.assertEqual(mixed_bp, [2010, 2019])
+
+    def test_comparaison_train_ignore_sous_periode_since_2022_vide(self):
+        dates = pd.bdate_range('2018-01-02', '2021-12-31')
+        performance = pd.DataFrame({
+            'Top': 100.0 * (1.0004 ** np.arange(len(dates))),
+            'Worst': 100.0 * (0.9998 ** np.arange(len(dates))),
+            'Bench': 100.0 * (1.0002 ** np.arange(len(dates))),
+        }, index=dates)
+        period_metrics = pd.DataFrame([
+            {
+                'period_id': 'before_2019',
+                'period_label': 'Avant 2019',
+                'actual_start_date': '2018-01-02',
+                'actual_end_date': '2018-12-31',
+                'observation_count': 260,
+                'robust_score': 0.3,
+            },
+            {
+                'period_id': '2019_2021',
+                'period_label': '2019-2021',
+                'actual_start_date': '2019-01-01',
+                'actual_end_date': '2021-12-31',
+                'observation_count': 780,
+                'robust_score': 0.5,
+            },
+            {
+                'period_id': 'since_2022',
+                'period_label': 'Depuis 2022',
+                'actual_start_date': None,
+                'actual_end_date': None,
+                'observation_count': 0,
+                'robust_score': float('nan'),
+            },
+        ])
+        batch = {
+            'screen': pd.DataFrame(),
+            'results': {
+                'Baseline': {
+                    'figure': None,
+                    'metadata': {'test_name': 'Baseline', 'metric': 'Score_Baseline'},
+                    'performance': performance,
+                    'period_metrics': period_metrics,
+                    'robust_score': 0.4,
+                },
+                'DVD Yield FY1__diff_3': {
+                    'figure': None,
+                    'metadata': {
+                        'test_name': 'DVD Yield FY1__diff_3',
+                        'metric': 'Score_Incremental_DVD Yield FY1__diff_3',
+                    },
+                    'performance': performance * 1.02,
+                    'period_metrics': period_metrics,
+                    'robust_score': 0.6,
+                },
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            comparisons, figures = func.export_and_plot_comparisons(
+                batch=batch,
+                label='TRAIN',
+                export_root=tmp_dir,
+                export_name='TEST_RUN',
+                period_breakpoints=[2019, 2022],
+                max_tests=5,
+                show_plot=False,
+            )
+
+        self.assertNotIn('since_2022', comparisons)
+        self.assertNotIn('since_2022', figures)
+        self.assertEqual(list(comparisons), ['total', 'before_2019', '2019_2021'])
+        extracted = func.extract_comparison_candidates(
+            comparisons['total'],
+            valid_columns=['DVD Yield FY1__diff_3', 'Other'],
+        )
+        self.assertEqual(extracted, ['DVD Yield FY1__diff_3'])
+
+    def test_comparaison_sans_breakpoint_ne_duplique_pas_all(self):
+        dates = pd.bdate_range('2022-01-03', '2022-06-30')
+        performance = pd.DataFrame({
+            'Top': 100.0 * (1.0005 ** np.arange(len(dates))),
+            'Worst': 100.0 * (0.9997 ** np.arange(len(dates))),
+            'Bench': 100.0 * (1.0001 ** np.arange(len(dates))),
+        }, index=dates)
+        results = {
+            'incremental': {
+                'screen': pd.DataFrame(),
+                'results': {
+                    'Baseline': {
+                        'figure': None,
+                        'metadata': {'test_name': 'Baseline', 'metric': 'Score_Baseline'},
+                        'performance': performance,
+                        'period_metrics': pd.DataFrame([{
+                            'period_id': 'all',
+                            'period_label': 'Échantillon complet',
+                            'actual_start_date': '2022-01-03',
+                            'actual_end_date': '2022-06-30',
+                            'observation_count': len(dates),
+                            'robust_score': 0.2,
+                        }]),
+                        'robust_score': 0.2,
+                    },
+                },
+            },
+        }
+
+        comparisons = func.prepare_performance_comparisons_by_period(
+            results=results, period_breakpoints=[],
+        )
+
+        self.assertEqual(list(comparisons), ['total'])
+
+    def test_screen_start_date_none_conserve_rebalancement_fin_decembre(self):
+        screen, returns, benchmark = _deterministic_backtest_data()
+        with (
+            warnings.catch_warnings(),
+            patch('tqdm.tqdm', new=lambda iterable, **kwargs: iterable),
+        ):
+            warnings.simplefilter('ignore')
+            result = func.run_top_worst_backtest(
+                screen, returns, 'Signal', None,
+                bench=benchmark,
+                start_date='2023-12-01',
+                screen_start_date=None,
+                period_breakpoints=[2020, 2025],
+                show_plot=False,
+                build_figure=False,
+            )
+
+        # Décembre 2023 (mois pair) est conservé -> investi dès janvier 2024.
+        self.assertEqual(result['performance'].index.min().month, 1)
+        # Les breakpoints hors fenêtre (2020 et 2025) sont filtrés.
+        self.assertEqual(result['metadata']['period_breakpoints'], [])
+        self.assertEqual(result['period_metrics']['period_id'].tolist(), ['all'])
+
+
 if __name__ == '__main__':
     unittest.main()

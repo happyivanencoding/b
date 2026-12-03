@@ -48,8 +48,46 @@ CLASSIC_METRIC_COLUMNS = tuple(
     for portfolio in ('top', 'worst', 'bench')
     for metric in CLASSIC_METRIC_NAMES
 )
-# 2009 pour la crise financière, 2020 pour la pandémie, 2022 pour le régime inflationniste et 2024 pour la normalisation.
-RECOMMENDED_PERIOD_BREAKPOINTS = [2009, 2022]
+# Ruptures de régimes par défaut : 2010 (post-crise), 2019 (pré-COVID) et 2022 (régime inflationniste).
+RECOMMENDED_PERIOD_BREAKPOINTS = [2010, 2019, 2022]
+
+
+def _parse_breakpoint_year(value):
+    """Extrait une année entière depuis un entier, une chaîne ou une date."""
+    if isinstance(value, (int, np.integer)):
+        year = int(value)
+    elif isinstance(value, str) and value.strip().isdigit():
+        year = int(value.strip())
+    else:
+        timestamp = pd.Timestamp(value)
+        if pd.isna(timestamp):
+            raise ValueError(f'Breakpoint invalide : {value}')
+        year = int(timestamp.year)
+    if year < 1000 or year > 9999:
+        raise ValueError(f'Année de breakpoint invalide : {value}')
+    return year
+
+
+def filter_period_breakpoints(period_breakpoints, start_date=None, end_date=None):
+    """Conserve uniquement les breakpoints qui découpent vraiment la fenêtre.
+
+    Une année ``y`` n'est gardée que s'il existe des données avant ``y``
+    (``start_year < y``) et à partir de ``y`` (``y <= end_year``).
+    Cela évite les sous-périodes vides (par exemple ``since_2022`` sur un train < 2022).
+    """
+    if not period_breakpoints:
+        return []
+    start_year = None if start_date is None else pd.Timestamp(start_date).year
+    end_year = None if end_date is None else pd.Timestamp(end_date).year
+    valid_years = []
+    for value in period_breakpoints:
+        year = _parse_breakpoint_year(value)
+        if start_year is not None and year <= start_year:
+            continue
+        if end_year is not None and year > end_year:
+            continue
+        valid_years.append(year)
+    return sorted(set(valid_years))
 
 
 # Exemple de configuration : un poids strictement positif active la dimension ; zéro la désactive.
@@ -604,9 +642,173 @@ def _component_weight(options, dimension):
     return weight if pd.notna(weight) and weight > 0 else 0.0
 
 
-def prepare_signal_derivatives(screen, variable, options, dimensions,
-                               group_cols=None):
-    """Génère tous les horizons demandés après un tri unique par titre et date."""
+# def prepare_signal_derivatives(screen, variable, options, dimensions,
+#                                group_cols=None):
+#     """Génère tous les horizons demandés après un tri unique par titre et date."""
+#     group_cols = GROUP_COLS if group_cols is None else group_cols
+#     dimensions = tuple(dict.fromkeys(
+#         _canonical_dimension(dimension) for dimension in dimensions
+#         if _canonical_dimension(dimension) != 'level'
+#     ))
+#     unknown_dimensions = set(dimensions) - set(COMPARISON_DIMENSIONS)
+#     if unknown_dimensions:
+#         raise ValueError(f'Dimensions dérivées inconnues : {sorted(unknown_dimensions)}')
+#     if not dimensions:
+#         return screen
+
+#     isin_values = (
+#         screen['ISIN'].to_numpy()
+#         if 'ISIN' in screen.columns else screen.index.to_numpy()
+#     )
+#     ordered_data = {
+#         '_position': np.arange(len(screen)),
+#         '_isin': isin_values,
+#         '_date': pd.to_datetime(screen['Date']).to_numpy(),
+#         '_value': screen[variable].to_numpy(),
+#     }
+#     if any(dimension.startswith('rank_diff_') for dimension in dimensions):
+#         ordered_data['_rank_value'] = (
+#             screen.groupby(group_cols, observed=False)[variable]
+#             .rank(pct=True, ascending=options['higher_is_better']) * 10
+#         ).to_numpy()
+#     ordered = pd.DataFrame(ordered_data).sort_values(['_isin', '_date'])
+#     ordered_groups = ordered.groupby('_isin')
+#     filled_values = (
+#         ordered_groups['_value'].ffill()
+#         if any(dimension.startswith('pct_') for dimension in dimensions)
+#         else None
+#     )
+#     derivatives = {}
+#     for dimension in dimensions:
+#         base_dimension, period_text = dimension.rsplit('_', 1)
+#         period = int(period_text)
+#         if base_dimension == 'pct':
+#             derived = filled_values.groupby(ordered['_isin']).pct_change(
+#                 periods=period, fill_method=None,
+#             )
+#         elif base_dimension == 'rank_diff':
+#             derived = ordered_groups['_rank_value'].diff(periods=period)
+#         else:
+#             derived = ordered_groups['_value'].diff(periods=period)
+#         derivatives[f'{variable}__{dimension}'] = pd.Series(
+#             derived.to_numpy(), index=ordered['_position'],
+#         ).sort_index().to_numpy()
+
+#     screen[list(derivatives)] = pd.DataFrame(
+#         derivatives, index=screen.index,
+#     )
+#     # Regroupe les blocs après l'ajout massif pour éviter la fragmentation pandas.
+#     screen._consolidate_inplace()
+#     return screen
+
+
+# def prepare_signal_derivatives(
+#     screen,
+#     variable,
+#     options,
+#     dimensions,
+#     group_cols=None,
+#     ffill_limit=None,  # Optional: e.g., set to 3 to stop forward-filling after 3 months
+# ):
+#     """Generates calendar-aligned end-of-month horizons with forward-filling."""
+#     group_cols = GROUP_COLS if group_cols is None else group_cols
+#     dimensions = tuple(dict.fromkeys(
+#         _canonical_dimension(dimension) for dimension in dimensions
+#         if _canonical_dimension(dimension) != 'level'
+#     ))
+#     unknown_dimensions = set(dimensions) - set(COMPARISON_DIMENSIONS)
+#     if unknown_dimensions:
+#         raise ValueError(f'Dimensions dérivées inconnues : {sorted(unknown_dimensions)}')
+#     if not dimensions:
+#         return screen
+
+#     isin_values = (
+#         screen['ISIN'].to_numpy()
+#         if 'ISIN' in screen.columns else screen.index.to_numpy()
+#     )
+
+#     # Normalize dates to calendar month-end so shifts align on exact months
+#     month_end_dates = (
+#         pd.to_datetime(screen['Date']).dt.to_period('M').dt.to_timestamp('M')
+#     )
+
+#     need_rank = any(d.startswith('rank_diff_') for d in dimensions)
+#     ordered_data = {
+#         '_position': np.arange(len(screen)),
+#         '_isin': isin_values,
+#         '_date': month_end_dates.to_numpy(),
+#         '_value': screen[variable].to_numpy(),
+#     }
+#     if need_rank:
+#         ordered_data['_rank_value'] = (
+#             screen.groupby(group_cols, observed=False)[variable]
+#             .rank(pct=True, ascending=options['higher_is_better']) * 10
+#         ).to_numpy()
+
+#     ordered = pd.DataFrame(ordered_data).sort_values(['_isin', '_date'])
+
+#     # Build a complete end-of-month grid between the global min and max dates
+#     all_months = pd.date_range(
+#         ordered['_date'].min(), ordered['_date'].max(), freq='ME'
+#     )
+#     unique_isins = ordered['_isin'].unique()
+#     full_index = pd.MultiIndex.from_product(
+#         [unique_isins, all_months], names=['_isin', '_date']
+#     )
+
+#     # Reindex onto the full calendar grid (inserts NaN rows for skipped months)
+#     grid = ordered.set_index(['_isin', '_date']).reindex(full_index)
+#     grid_groups = grid.groupby(level='_isin', sort=False)
+
+#     # Forward-fill across skipped months and NaN values for ALL transformations
+#     filled_value = grid_groups['_value'].ffill(limit=ffill_limit)
+#     filled_rank = (
+#         grid_groups['_rank_value'].ffill(limit=ffill_limit)
+#         if need_rank else None
+#     )
+
+#     # Keep only rows that originally existed in `screen`, sorted back to original order
+#     valid_mask = grid['_position'].notna()
+#     orig_positions = grid.loc[valid_mask, '_position'].astype(int).to_numpy()
+
+#     derivatives = {}
+#     for dimension in dimensions:
+#         base_dimension, period_text = dimension.rsplit('_', 1)
+#         period = int(period_text)
+
+#         if base_dimension == 'pct':
+#             derived_grid = filled_value.groupby(level='_isin', sort=False).pct_change(
+#                 periods=period, fill_method=None
+#             )
+#         elif base_dimension == 'rank_diff':
+#             derived_grid = filled_rank.groupby(level='_isin', sort=False).diff(
+#                 periods=period
+#             )
+#         else:
+#             derived_grid = filled_value.groupby(level='_isin', sort=False).diff(
+#                 periods=period
+#             )
+
+#         # Map calendar-shifted values back to original `screen` row positions
+#         aligned = pd.Series(
+#             derived_grid.loc[valid_mask].to_numpy(), index=orig_positions
+#         ).sort_index().to_numpy()
+
+#         derivatives[f'{variable}__{dimension}'] = aligned
+
+#     screen[list(derivatives)] = pd.DataFrame(derivatives, index=screen.index)
+#     screen._consolidate_inplace()
+#     return screen
+
+def prepare_signal_derivatives(
+    screen,
+    variable,
+    options,
+    dimensions,
+    group_cols=None,
+    ffill_limit=None,
+):
+    """Calcule les dérivées sur la grille complète des dates du panel avec ffill."""
     group_cols = GROUP_COLS if group_cols is None else group_cols
     dimensions = tuple(dict.fromkeys(
         _canonical_dimension(dimension) for dimension in dimensions
@@ -618,48 +820,82 @@ def prepare_signal_derivatives(screen, variable, options, dimensions,
     if not dimensions:
         return screen
 
-    isin_values = (
-        screen['ISIN'].to_numpy()
-        if 'ISIN' in screen.columns else screen.index.to_numpy()
-    )
-    ordered_data = {
-        '_position': np.arange(len(screen)),
-        '_isin': isin_values,
-        '_date': pd.to_datetime(screen['Date']).to_numpy(),
+    if 'ISIN' in screen.columns:
+        isins = screen['ISIN']
+    elif screen.index.name == 'ISIN':
+        isins = screen.index.to_series(index=screen.index)
+    else:
+        raise KeyError("La colonne ou l'index 'ISIN' est requis dans `screen` pour aligner les dates.")
+
+    dates = pd.to_datetime(screen['Date'])
+
+    # Conserve la dernière ligne en cas de doublon exact (ISIN, Date).
+    work = pd.DataFrame({
+        '_isin': isins.to_numpy(),
+        '_date': dates.to_numpy(),
         '_value': screen[variable].to_numpy(),
-    }
-    if any(dimension.startswith('rank_diff_') for dimension in dimensions):
-        ordered_data['_rank_value'] = (
+    })
+
+    if work.duplicated(['_isin', '_date']).any():
+        work_unique = work.drop_duplicates(['_isin', '_date'], keep='last')
+    else:
+        work_unique = work
+
+    # Construit la grille complète des dates du panel (lignes = Date, colonnes = ISIN).
+    panel_dates = np.sort(work_unique['_date'].dropna().unique())
+
+    value_matrix = (
+        work_unique.dropna(subset=['_isin', '_date'])
+        .pivot(index='_date', columns='_isin', values='_value')
+        .reindex(index=panel_dates)
+    )
+
+    # Forward-fill uniquement après la première apparition de chaque titre.
+    filled_matrix = value_matrix.ffill(axis=0, limit=ffill_limit)
+
+    # Pour rank_diff : calcule le rang par groupe puis projette sur la matrice Date x ISIN.
+    need_rank = any(d.startswith('rank_diff_') for d in dimensions)
+    if need_rank:
+        raw_ranks = (
             screen.groupby(group_cols, observed=False)[variable]
             .rank(pct=True, ascending=options['higher_is_better']) * 10
         ).to_numpy()
-    ordered = pd.DataFrame(ordered_data).sort_values(['_isin', '_date'])
-    ordered_groups = ordered.groupby('_isin')
-    filled_values = (
-        ordered_groups['_value'].ffill()
-        if any(dimension.startswith('pct_') for dimension in dimensions)
-        else None
-    )
+        rank_df = pd.DataFrame({
+            '_isin': isins.to_numpy(),
+            '_date': dates.to_numpy(),
+            '_rank': raw_ranks,
+        }).drop_duplicates(['_isin', '_date'], keep='last')
+
+        filled_rank_matrix = (
+            rank_df.dropna(subset=['_isin', '_date'])
+            .pivot(index='_date', columns='_isin', values='_rank')
+            .reindex(index=panel_dates)
+            .ffill(axis=0, limit=ffill_limit)
+        )
+
+    # Réaligne chaque ligne de `screen` par indexation vectorisée.
+    row_idx = value_matrix.index.get_indexer(dates.to_numpy())
+    col_idx = value_matrix.columns.get_indexer(isins.to_numpy())
+    valid_lookup = (row_idx >= 0) & (col_idx >= 0)
+
     derivatives = {}
     for dimension in dimensions:
         base_dimension, period_text = dimension.rsplit('_', 1)
         period = int(period_text)
-        if base_dimension == 'pct':
-            derived = filled_values.groupby(ordered['_isin']).pct_change(
-                periods=period, fill_method=None,
-            )
-        elif base_dimension == 'rank_diff':
-            derived = ordered_groups['_rank_value'].diff(periods=period)
-        else:
-            derived = ordered_groups['_value'].diff(periods=period)
-        derivatives[f'{variable}__{dimension}'] = pd.Series(
-            derived.to_numpy(), index=ordered['_position'],
-        ).sort_index().to_numpy()
 
-    screen[list(derivatives)] = pd.DataFrame(
-        derivatives, index=screen.index,
-    )
-    # Regroupe les blocs après l'ajout massif pour éviter la fragmentation pandas.
+        if base_dimension == 'pct':
+            mat = filled_matrix.pct_change(periods=period, fill_method=None)
+        elif base_dimension == 'rank_diff':
+            mat = filled_rank_matrix.diff(periods=period)
+        else:
+            mat = filled_matrix.diff(periods=period)
+
+        arr = mat.to_numpy()
+        out = np.full(len(screen), np.nan, dtype=float)
+        out[valid_lookup] = arr[row_idx[valid_lookup], col_idx[valid_lookup]]
+        derivatives[f'{variable}__{dimension}'] = out
+
+    screen[list(derivatives)] = pd.DataFrame(derivatives, index=screen.index)
     screen._consolidate_inplace()
     return screen
 
@@ -669,6 +905,7 @@ def build_signal_component(screen, variable, options, group_cols=None,
                            precomputed_dimensions=None):
     """Construit le niveau et les variations explicites à 1, 3, 6 ou 12 périodes."""
     group_cols = GROUP_COLS if group_cols is None else group_cols
+    group_list = [group_cols] if isinstance(group_cols, str) else list(group_cols)
     contribution = pd.Series(0.0, index=screen.index)
     precomputed_dimensions = set(precomputed_dimensions or ())
 
@@ -691,20 +928,21 @@ def build_signal_component(screen, variable, options, group_cols=None,
         if weight == 0:
             continue
 
-        screen[column] = screen[column].replace([np.inf, -np.inf], np.nan)
-        screen = handle_missing_values(screen, [column], group_cols)
+        # Mini-DataFrame temporaire : plus d'insertion/suppression sur le gros `screen`
         score_col = f'{column}__score'
-        screen[score_col] = screen[column]
+        work = screen[group_list].copy()
+        work[score_col] = screen[column].replace([np.inf, -np.inf], np.nan)
+        work = handle_missing_values(work, [score_col], group_cols)
+
         component_direction = (
             True if component.startswith('rank_diff_')
             else options['higher_is_better']
         )
-        screen = neutralize_score(screen, score_col, component_direction, group_cols)
-        contribution = contribution.add(screen[score_col] * weight, fill_value=0.0)
+        work = neutralize_score(work, score_col, component_direction, group_cols)
+        contribution = contribution.add(work[score_col] * weight, fill_value=0.0)
 
         if component != 'level' and not keep_derived_columns:
             screen.drop(columns=[column], inplace=True)
-        screen.drop(columns=[score_col], inplace=True)
 
     return screen, contribution
 
@@ -715,7 +953,9 @@ def calculate_composite_score(screen, score_col, signal_config, group_cols=None,
                               precomputed_derivatives=None):
     """Agrège les signaux et conserve par défaut les variables dérivées dans screen."""
     group_cols = GROUP_COLS if group_cols is None else group_cols
+    group_list = [group_cols] if isinstance(group_cols, str) else list(group_cols)
     signal_config = _resolve_signal_config(screen, signal_config)
+
     if signals_prepared:
         prepared = screen.copy() if copy_data else screen
         resolved_config = copy.deepcopy(signal_config)
@@ -723,6 +963,7 @@ def calculate_composite_score(screen, score_col, signal_config, group_cols=None,
         prepared, resolved_config = prepare_signals(
             screen, signal_config, group_cols, copy_data=copy_data,
         )
+
     precomputed_derivatives = precomputed_derivatives or {}
     total_score = pd.Series(0.0, index=prepared.index)
     active_signals = 0
@@ -744,8 +985,17 @@ def calculate_composite_score(screen, score_col, signal_config, group_cols=None,
     if not active_signals:
         raise ValueError('Aucun signal actif et disponible n’a été fourni.')
 
-    prepared[score_col] = total_score
-    return neutralize_score(prepared, score_col, higher_is_better=True, group_cols=group_cols)
+    # Neutralisation sur mini-DataFrame + ajout via pd.concat (zéro fragmentation)
+    work = prepared[group_list].copy()
+    work[score_col] = total_score
+    work = neutralize_score(work, score_col, higher_is_better=True, group_cols=group_cols)
+
+    if score_col in prepared.columns:
+        prepared[score_col] = work[score_col]
+    else:
+        prepared = pd.concat([prepared, work[[score_col]]], axis=1)
+
+    return prepared
 
 
 def describe_signal_config(signal_config, role='signal'):
@@ -811,15 +1061,35 @@ def run_top_worst_backtest(screen, returns, metric, list_noire_path, bench=DEFAU
                            build_figure=True, bench_perf=None,
                            start_date=DEFAULT_START_DATE, freq_rebal=1,
                            fill_method='copy', retain_builders=False,
-                           monthly_base_cache=None):
+                           monthly_base_cache=None,
+                           screen_start_date='mois_impair'):
     """Exécute Top/Worst et ne conserve les builders que sur demande."""
     _bind_monthly_base_cache(screen, monthly_base_cache)
     backtest_screen, backtest_returns = _backtest_inputs(
         screen, returns, metric=metric, bench=bench,
     )
-    resolved_breakpoints = list(
+    # Aligne les breakpoints de régime sur la fenêtre réelle du backtest (train ou test).
+    effective_start = pd.Timestamp(start_date)
+    effective_end = None
+    if bench_perf is not None and not bench_perf.empty:
+        bench_dates = pd.to_datetime(bench_perf.index, errors='coerce').dropna()
+        if not bench_dates.empty:
+            effective_start = bench_dates.min()
+            effective_end = bench_dates.max()
+    else:
+        return_dates = pd.to_datetime(backtest_returns.index, errors='coerce').dropna()
+        if not return_dates.empty:
+            effective_start = max(effective_start, return_dates.min())
+            effective_end = return_dates.max()
+
+    raw_breakpoints = (
         RECOMMENDED_PERIOD_BREAKPOINTS
         if period_breakpoints is None else period_breakpoints
+    )
+    resolved_breakpoints = filter_period_breakpoints(
+        raw_breakpoints,
+        start_date=effective_start,
+        end_date=effective_end,
     )
     builder_top = PtfBuilder(
         backtest_screen, backtest_returns, ptf_name=f'{metric}_top', bench=bench,
@@ -843,6 +1113,7 @@ def run_top_worst_backtest(screen, returns, metric, list_noire_path, bench=DEFAU
         builder_bottom=builder_worst,
         start_date=pd.Timestamp(start_date),
         freq_rebal=freq_rebal,
+        screen_start_date=screen_start_date,
         fill_method=fill_method,
     )
     comparison = builder_top.calculate_top_vs_bottom_results(
@@ -1171,85 +1442,85 @@ def test_unitary_signals(screen, returns, signal_config, list_noire_path,
     return {'screen': working_screen, 'results': results}
 
 
-def test_incremental_signals(screen, returns, baseline_config, candidate_config,
-                             list_noire_path, n_jobs=1, **backtest_options):
-    """Compare une base et ses candidats après un calcul groupé des scores."""
-    backtest_options = _ensure_monthly_base_cache(backtest_options)
-    baseline_config = _resolve_signal_config(screen, baseline_config)
-    results = {}
-    tasks = []
-    baseline_metric = 'Score_Baseline'
-    scored_screen = screen.copy()
-    scored_screen = calculate_composite_score(
-        scored_screen,
-        baseline_metric,
-        baseline_config,
-        keep_derived_columns=False,
-    )
-    tasks.append({
-        'name': 'Baseline',
-        'metric': baseline_metric,
-        'metric_values': scored_screen[baseline_metric].to_numpy(copy=True),
-        'metadata': {
-            'test_type': 'incremental_baseline',
-            'test_name': 'Baseline',
-            'components': describe_signal_config(baseline_config, role='baseline'),
-        },
-    })
-    scored_screen.drop(columns=[baseline_metric], inplace=True)
+# def test_incremental_signals(screen, returns, baseline_config, candidate_config,
+#                              list_noire_path, n_jobs=1, **backtest_options):
+#     """Compare une base et ses candidats après un calcul groupé des scores."""
+#     backtest_options = _ensure_monthly_base_cache(backtest_options)
+#     baseline_config = _resolve_signal_config(screen, baseline_config)
+#     results = {}
+#     tasks = []
+#     baseline_metric = 'Score_Baseline'
+#     scored_screen = screen.copy()
+#     scored_screen = calculate_composite_score(
+#         scored_screen,
+#         baseline_metric,
+#         baseline_config,
+#         keep_derived_columns=False,
+#     )
+#     tasks.append({
+#         'name': 'Baseline',
+#         'metric': baseline_metric,
+#         'metric_values': scored_screen[baseline_metric].to_numpy(copy=True),
+#         'metadata': {
+#             'test_type': 'incremental_baseline',
+#             'test_name': 'Baseline',
+#             'components': describe_signal_config(baseline_config, role='baseline'),
+#         },
+#     })
+#     scored_screen.drop(columns=[baseline_metric], inplace=True)
 
-    for variable, options in candidate_config.items():
-        if variable in baseline_config:
-            print(f'Avertissement : {variable} appartient déjà à la base. Signal ignoré.')
-            continue
+#     for variable, options in candidate_config.items():
+#         if variable in baseline_config:
+#             print(f'Avertissement : {variable} appartient déjà à la base. Signal ignoré.')
+#             continue
 
-        resolved_candidate = _resolve_signal_config(screen, {variable: options})
-        if not resolved_candidate:
-            continue
-        incremental_config = copy.deepcopy(baseline_config)
-        incremental_config.update(resolved_candidate)
-        metric = f'Score_Incremental_{variable}'
-        print(f'Test incrémental : {variable}')
-        scored_screen = calculate_composite_score(
-            scored_screen,
-            metric,
-            incremental_config,
-            keep_derived_columns=False,
-        )
-        tasks.append({
-            'name': variable,
-            'metric': metric,
-            'metric_values': scored_screen[metric].to_numpy(copy=True),
-            'metadata': {
-                'test_type': 'incremental_candidate',
-                'test_name': variable,
-                'components': (
-                    describe_signal_config(baseline_config, role='baseline')
-                    + describe_signal_config(resolved_candidate, role='candidate')
-                ),
-            },
-        })
-        scored_screen.drop(columns=[metric], inplace=True)
+#         resolved_candidate = _resolve_signal_config(screen, {variable: options})
+#         if not resolved_candidate:
+#             continue
+#         incremental_config = copy.deepcopy(baseline_config)
+#         incremental_config.update(resolved_candidate)
+#         metric = f'Score_Incremental_{variable}'
+#         print(f'Test incrémental : {variable}')
+#         scored_screen = calculate_composite_score(
+#             scored_screen,
+#             metric,
+#             incremental_config,
+#             keep_derived_columns=False,
+#         )
+#         tasks.append({
+#             'name': variable,
+#             'metric': metric,
+#             'metric_values': scored_screen[metric].to_numpy(copy=True),
+#             'metadata': {
+#                 'test_type': 'incremental_candidate',
+#                 'test_name': variable,
+#                 'components': (
+#                     describe_signal_config(baseline_config, role='baseline')
+#                     + describe_signal_config(resolved_candidate, role='candidate')
+#                 ),
+#             },
+#         })
+#         scored_screen.drop(columns=[metric], inplace=True)
 
-    backtest_screen = _screen_for_backtest_metrics(
-        scored_screen,
-        [],
-        backtest_options.get('bench', DEFAULT_BENCHMARK),
-    )
-    del scored_screen
-    task_results = _run_signal_tasks(
-        backtest_screen,
-        returns,
-        tasks,
-        list_noire_path,
-        backtest_options,
-        n_jobs,
-    )
-    results.update({
-        task['name']: result
-        for task, result in zip(tasks, task_results)
-    })
-    return {'screen': screen, 'results': results}
+#     backtest_screen = _screen_for_backtest_metrics(
+#         scored_screen,
+#         [],
+#         backtest_options.get('bench', DEFAULT_BENCHMARK),
+#     )
+#     del scored_screen
+#     task_results = _run_signal_tasks(
+#         backtest_screen,
+#         returns,
+#         tasks,
+#         list_noire_path,
+#         backtest_options,
+#         n_jobs,
+#     )
+#     results.update({
+#         task['name']: result
+#         for task, result in zip(tasks, task_results)
+#     })
+#     return {'screen': screen, 'results': results}
 
 
 def test_composite_signal(screen, returns, score_col, signal_config,
@@ -1816,8 +2087,21 @@ def _comparison_metrics(results=None, export_dir=None):
     return pd.DataFrame()
 
 
-def _comparison_period_definitions(metrics, period_breakpoints=None):
-    """Décrit la période totale et les sous-périodes disponibles dans les métriques."""
+def _period_has_enough_dates(performance_index, start, end, min_points=2):
+    """Vérifie qu'une sous-période contient assez d'observations dans les courbes."""
+    if performance_index is None or len(performance_index) == 0:
+        return True
+    mask = pd.Series(True, index=performance_index)
+    if start is not None and pd.notna(start):
+        mask &= performance_index >= pd.Timestamp(start)
+    if end is not None and pd.notna(end):
+        mask &= performance_index <= pd.Timestamp(end)
+    return int(mask.sum()) >= min_points
+
+
+def _comparison_period_definitions(metrics, period_breakpoints=None,
+                                   performance_index=None):
+    """Décrit la période totale et les sous-périodes réellement présentes dans les données."""
     total_period = {
         'id': 'total',
         'label': 'Période totale',
@@ -1828,9 +2112,14 @@ def _comparison_period_definitions(metrics, period_breakpoints=None):
         'period_id', 'period_label', 'actual_start_date', 'actual_end_date',
     }
     if isinstance(metrics, pd.DataFrame) and required_columns.issubset(metrics.columns):
+        columns_to_read = [
+            'period_id', 'period_label', 'actual_start_date', 'actual_end_date',
+        ]
+        if 'observation_count' in metrics.columns:
+            columns_to_read.append('observation_count')
         period_rows = metrics.loc[
             metrics['period_id'].notna(),
-            ['period_id', 'period_label', 'actual_start_date', 'actual_end_date'],
+            columns_to_read,
         ].drop_duplicates('period_id', keep='last').copy()
         if not period_rows.empty:
             total_rows = period_rows.loc[
@@ -1840,9 +2129,21 @@ def _comparison_period_definitions(metrics, period_breakpoints=None):
                 total_label = total_rows.iloc[0]['period_label']
                 if pd.notna(total_label):
                     total_period['label'] = str(total_label)
+            # On écarte 'total', 'all' (redondant avec total) et toute sous-période vide.
             subperiod_rows = period_rows.loc[
-                ~period_rows['period_id'].astype(str).eq('total')
+                ~period_rows['period_id'].astype(str).isin({'total', 'all'})
             ].copy()
+            if 'observation_count' in subperiod_rows.columns:
+                obs_counts = pd.to_numeric(
+                    subperiod_rows['observation_count'], errors='coerce',
+                ).fillna(0)
+                subperiod_rows = subperiod_rows.loc[obs_counts.ge(2)].copy()
+            # Une sous-période sans dates effectives (NaN/NaN) est vide et ne doit pas être tracée.
+            has_any_date = (
+                subperiod_rows['actual_start_date'].notna()
+                | subperiod_rows['actual_end_date'].notna()
+            )
+            subperiod_rows = subperiod_rows.loc[has_any_date].copy()
             if not subperiod_rows.empty:
                 subperiod_rows['_start_sort'] = pd.to_datetime(
                     subperiod_rows['actual_start_date'], errors='coerce',
@@ -1852,16 +2153,36 @@ def _comparison_period_definitions(metrics, period_breakpoints=None):
                 )
                 subperiods = []
                 for _, row in subperiod_rows.iterrows():
+                    start = None if pd.isna(row['actual_start_date']) else row['actual_start_date']
+                    end = None if pd.isna(row['actual_end_date']) else row['actual_end_date']
+                    if not _period_has_enough_dates(performance_index, start, end):
+                        continue
                     subperiods.append({
                         'id': str(row['period_id']),
                         'label': str(row['period_label']),
-                        'start': row['actual_start_date'],
-                        'end': row['actual_end_date'],
+                        'start': start,
+                        'end': end,
                     })
                 return [total_period, *subperiods]
             return [total_period]
     if period_breakpoints:
-        return [total_period, *build_periods_from_breakpoints(period_breakpoints)]
+        effective_breakpoints = period_breakpoints
+        if performance_index is not None and len(performance_index) > 0:
+            effective_breakpoints = filter_period_breakpoints(
+                period_breakpoints,
+                start_date=performance_index.min(),
+                end_date=performance_index.max(),
+            )
+        if not effective_breakpoints:
+            return [total_period]
+        subperiods = [
+            period for period in build_periods_from_breakpoints(effective_breakpoints)
+            if period.get('id') != 'all'
+            and _period_has_enough_dates(
+                performance_index, period.get('start'), period.get('end'),
+            )
+        ]
+        return [total_period, *subperiods]
     return [total_period]
 
 
@@ -1952,13 +2273,35 @@ def prepare_performance_comparison(results=None, export_dir=None, save_path=None
     }
 
 
+def _combined_performance_index(sources):
+    """Réunit les dates réellement disponibles dans les séries de performance."""
+    indexes = [
+        pd.to_datetime(source['performance'].index, errors='coerce').dropna()
+        for source in sources.values()
+        if isinstance(source.get('performance'), pd.DataFrame)
+        and not source['performance'].empty
+    ]
+    if not indexes:
+        return None
+    combined_index = indexes[0]
+    for index in indexes[1:]:
+        combined_index = combined_index.union(index)
+    return combined_index.sort_values()
+
+
 def prepare_performance_comparisons_by_period(results=None, export_dir=None,
                                                max_tests=8,
                                                include_worst_benchmark_ratio=False,
                                                period_breakpoints=None):
     """Prépare une comparaison indépendante pour la période totale et chaque segment."""
+    sources = _collect_performance_sources(results=results, export_dir=export_dir)
+    performance_index = _combined_performance_index(sources)
     metrics = _comparison_metrics(results=results, export_dir=export_dir)
-    periods = _comparison_period_definitions(metrics, period_breakpoints)
+    periods = _comparison_period_definitions(
+        metrics,
+        period_breakpoints=period_breakpoints,
+        performance_index=performance_index,
+    )
     comparisons = {}
     for period in periods:
         comparison = prepare_performance_comparison(
@@ -2397,23 +2740,30 @@ def plot_performance_comparison(performance, ratios, benchmark_column='Benchmark
 
     if period_definitions is None:
         periods = _comparison_period_definitions(
-            pd.DataFrame(), period_breakpoints,
+            pd.DataFrame(),
+            period_breakpoints,
+            performance_index=performance.index,
         )
     else:
         periods = []
         known_period_ids = set()
         for period in period_definitions:
             period_id = str(period.get('id', 'total'))
-            if period_id in known_period_ids:
+            if period_id in known_period_ids or period_id == 'all':
                 continue
-            known_period_ids.add(period_id)
             start = period.get('start')
             end = period.get('end')
+            clean_start = None if pd.isna(start) else start
+            clean_end = None if pd.isna(end) else end
+            # Ignore une sous-période sans bornes de dates (ex. régime vide hors fenêtre).
+            if period_id != 'total' and clean_start is None and clean_end is None:
+                continue
+            known_period_ids.add(period_id)
             periods.append({
                 'id': period_id,
                 'label': str(period.get('label', period_id)),
-                'start': None if pd.isna(start) else start,
-                'end': None if pd.isna(end) else end,
+                'start': clean_start,
+                'end': clean_end,
             })
         if 'total' not in known_period_ids:
             periods.insert(0, {
@@ -2728,3 +3078,357 @@ def export_backtest_results(results, output_dir, export_name=None, export_png=Tr
         'metrics_by_period': backtest_metrics,
         'registry': registry,
     }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#############################################################################
+def _normalize_signal_config(screen, signal_config):
+    """Normalise et résout la configuration des signaux."""
+    if not isinstance(signal_config, dict):
+        signal_config = {
+            variable: {'higher_is_better': _default_higher_is_better(variable)}
+            for variable in _config_variables(signal_config)
+        }
+    return _resolve_signal_config(screen, signal_config)
+
+
+def _validate_dimensions(dimensions):
+    """Normalise et vérifie la validité des dimensions demandées."""
+    requested = tuple(dict.fromkeys(
+        _canonical_dimension(dim) for dim in dimensions
+    ))
+    unknown = set(requested) - set(SIGNAL_DIMENSIONS)
+    if unknown:
+        raise ValueError(f'Dimensions inconnues : {sorted(unknown)}')
+    return requested
+
+def _apply_unitary_weight(base_options, target_dimension):
+    """Retourne une copie des options avec un poids de 1.0 sur une seule dimension."""
+    opts = copy.deepcopy(base_options)
+    for dim in SIGNAL_DIMENSIONS:
+        opts[f'weight_{dim}'] = 1.0 if dim == target_dimension else 0.0
+    return opts
+
+
+def build_derived_signals(screen, signal_config, dimensions=DEFAULT_SIGNAL_DIMENSIONS):
+    """Crée les colonnes dérivées dans `screen` et retourne (screen, variables, directions)."""
+    signal_config = _normalize_signal_config(screen, signal_config)
+    requested_dimensions = _validate_dimensions(dimensions)
+    derived_dimensions = tuple(d for d in requested_dimensions if d != 'level')
+
+    working_screen = screen
+    derived_variables = []
+    directions = {}
+
+    for variable, options in signal_config.items():
+        working_screen, prepared_config = prepare_signals(
+            working_screen, {variable: options}, copy_data=False,
+        )
+        if not prepared_config:
+            continue
+
+        prepared_var, prepared_opts = next(iter(prepared_config.items()))
+        scoring_opts = copy.deepcopy(prepared_opts)
+        scoring_opts.pop('denominator', None)
+
+        cols_before = set(working_screen.columns)
+        working_screen = prepare_signal_derivatives(
+            working_screen, prepared_var, scoring_opts, derived_dimensions,
+        )
+        new_cols = set(working_screen.columns) - cols_before
+
+        direction = scoring_opts.get(
+            'higher_is_better', _default_higher_is_better(variable)
+        )
+
+        # for label in SIGNAL_DIMENSIONS:
+        #     if label not in requested_dimensions:
+        #         continue
+
+        #     if label == 'level':
+        #         col = prepared_var
+        #     else:
+        #         col = f"{prepared_var}_{label}"
+        #         if col not in working_screen.columns:
+        #             matches = [c for c in new_cols if c.endswith(label)]
+        #             if matches:
+        #                 col = matches[0]
+
+        #     derived_variables.append(col)
+        #     directions[col] = direction
+
+        for label in SIGNAL_DIMENSIONS:
+            if label not in requested_dimensions:
+                continue
+
+            if label == 'level':
+                col = prepared_var
+                col_direction = direction
+            else:
+                # Match the exact double-underscore name created in prepare_signal_derivatives
+                col = f"{prepared_var}__{label}"
+                if col not in working_screen.columns:
+                    matches = [c for c in new_cols if c.endswith(f"__{label}")]
+                    if matches:
+                        col = matches[0]
+                
+                # Because rank already accounts for higher_is_better via ascending=...,
+                # an increase in rank_diff is ALWAYS better (True).
+                col_direction = True if label.startswith('rank_diff_') else direction
+
+            derived_variables.append(col)
+            directions[col] = col_direction
+
+
+    return working_screen, derived_variables, directions
+
+
+
+
+def test_unitary_signals(screen, returns, variables, list_noire_path,
+                         directions=None, n_jobs=1, **backtest_options):
+    """Teste chaque colonne de `variables` individuellement."""
+    backtest_options = _ensure_monthly_base_cache(backtest_options)
+    directions = directions or {}
+    tasks = []
+
+    for col in variables:
+        higher_is_better = directions.get(col, _default_higher_is_better(col))
+        col_options = _apply_unitary_weight(
+            {'higher_is_better': higher_is_better}, 'level'
+        )
+
+        print(f'Test de signal unitaire : {col}')
+        tasks.append({
+            'name': col,
+            'metric': f'Unitary_{col}',
+            'score_specification': {
+                'signal_config': {col: col_options},
+                'signals_prepared': True,
+            },
+            'drop_metric': True,
+            'metadata': {
+                'test_type': 'unitary',
+                'test_name': col,
+                'components': describe_signal_config({col: col_options}, role='unitary'),
+            },
+        })
+
+    task_results = _run_signal_tasks(
+        screen, returns, tasks, list_noire_path, backtest_options, n_jobs,
+    )
+    results = {
+        task['name']: result
+        for task, result in zip(tasks, task_results)
+    }
+    return {'screen': screen, 'results': results}
+
+
+
+
+
+
+
+
+
+
+
+
+
+    ##########################################################
+
+def _to_level_config(screen, spec, directions=None):
+    """Convertit une liste de colonnes déjà préparées (ou un dict) en config `level=1.0`."""
+    directions = directions or {}
+
+    # Si on passe encore un dict (ex: poids custom), on garde la résolution classique
+    if isinstance(spec, dict):
+        return _resolve_signal_config(screen, spec)
+
+    # Si c'est une liste de variables dérivées -> uniquement level = 1.0
+    config = {}
+    for col in spec:
+        higher_is_better = directions.get(col, _default_higher_is_better(col))
+        config[col] = _apply_unitary_weight(
+            {'higher_is_better': higher_is_better},
+            'level',
+        )
+    return _resolve_signal_config(screen, config)
+
+
+def test_incremental_signals(screen, returns, baseline, candidates,
+                             list_noire_path, directions=None,
+                             n_jobs=1, **backtest_options):
+    """Teste l'ajout incrémental de chaque colonne candidate (`level=1.0`) sur la base."""
+    backtest_options = _ensure_monthly_base_cache(backtest_options)
+    baseline_config = _to_level_config(screen, baseline, directions)
+    candidate_config = _to_level_config(screen, candidates, directions)
+
+    tasks = []
+    scored_screen = screen.copy()
+
+    # 1. Score Baseline
+    baseline_metric = 'Score_Baseline'
+    scored_screen = calculate_composite_score(
+        scored_screen,
+        baseline_metric,
+        baseline_config,
+        keep_derived_columns=False,
+    )
+    tasks.append({
+        'name': 'Baseline',
+        'metric': baseline_metric,
+        'metric_values': scored_screen[baseline_metric].to_numpy(copy=True),
+        'metadata': {
+            'test_type': 'incremental_baseline',
+            'test_name': 'Baseline',
+            'components': describe_signal_config(baseline_config, role='baseline'),
+        },
+    })
+    scored_screen.drop(columns=[baseline_metric], inplace=True)
+
+    # 2. Scores Incrémentaux (1 candidat = 1 colonne avec level=1.0)
+    for col, col_options in candidate_config.items():
+        if col in baseline_config:
+            print(f'Avertissement : {col} appartient déjà à la base. Signal ignoré.')
+            continue
+
+        single_candidate = {col: col_options}
+        incremental_config = {**copy.deepcopy(baseline_config), **single_candidate}
+        metric = f'Score_Incremental_{col}'
+
+        print(f'Test incrémental : {col}')
+        scored_screen = calculate_composite_score(
+            scored_screen,
+            metric,
+            incremental_config,
+            keep_derived_columns=False,
+        )
+        tasks.append({
+            'name': col,
+            'metric': metric,
+            'metric_values': scored_screen[metric].to_numpy(copy=True),
+            'metadata': {
+                'test_type': 'incremental_candidate',
+                'test_name': col,
+                'components': (
+                    describe_signal_config(baseline_config, role='baseline')
+                    + describe_signal_config(single_candidate, role='candidate')
+                ),
+            },
+        })
+        scored_screen.drop(columns=[metric], inplace=True)
+
+    # 3. Exécution du backtest
+    backtest_screen = _screen_for_backtest_metrics(
+        scored_screen,
+        [],
+        backtest_options.get('bench', DEFAULT_BENCHMARK),
+    )
+    del scored_screen
+
+    task_results = _run_signal_tasks(
+        backtest_screen, returns, tasks, list_noire_path, backtest_options, n_jobs,
+    )
+    results = {
+        task['name']: result
+        for task, result in zip(tasks, task_results)
+    }
+    return {'screen': screen, 'results': results}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def extract_comparison_candidates(comparison, valid_columns):
+    """Extrait les noms de colonnes candidats retenus dans une comparaison."""
+    valid_set = set(valid_columns)
+    candidates = []
+    for label in comparison['performance'].columns:
+        text = str(label)
+        if text in ('Benchmark', 'Worst') or text.endswith(' | Worst'):
+            continue
+        # Retire le préfixe de groupe (ex. 'incremental / ') et le suffixe ' | Top'.
+        col = text.split(' / ', 1)[-1]
+        if col.endswith(' | Top'):
+            col = col[:-len(' | Top')]
+        if col != 'Baseline' and col in valid_set and col not in candidates:
+            candidates.append(col)
+    return candidates
+
+
+def export_and_plot_comparisons(
+    batch,
+    label,
+    export_root,
+    export_name,
+    period_breakpoints=None,
+    max_tests=8,
+    export_html=False,
+    export_png=False,
+    show_plot=True,
+    batch_key='incremental',
+):
+    """Exporte un lot (train ou test) et affiche les comparaisons par période.
+
+    Les graphiques sont construits directement depuis ``batch`` en mémoire afin
+    d'éviter toute pollution par d'anciennes périodes présentes dans un export disque.
+    """
+    run_export_name = f'{export_name}_{label}'
+    batch_results = {batch_key: batch}
+
+    export_backtest_results(
+        results=batch_results,
+        output_dir=Path(export_root),
+        export_name=run_export_name,
+        export_html=export_html,
+        export_png=export_png,
+    )
+
+    comparisons_by_period = prepare_performance_comparisons_by_period(
+        results=batch_results,
+        max_tests=max_tests,
+        period_breakpoints=period_breakpoints,
+    )
+
+    figures = {}
+    for period_id, comparison in comparisons_by_period.items():
+        figures[period_id] = plot_performance_comparison(
+            performance=comparison['performance'],
+            ratios=comparison['ratios'],
+            benchmark_column='Benchmark',
+            title=f'Comparaison des performances - {label}',
+            save_path=None,
+            show_plot=show_plot,
+            rebase=True,
+            show_worst_performance=False,
+            period_definitions=comparison['period_definitions'],
+            default_period_id=period_id,
+        )
+    return comparisons_by_period, figures
