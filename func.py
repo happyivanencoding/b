@@ -3628,6 +3628,7 @@ def summarize_transformations(metrics_source, metric='robust_score',
             'median_value': float(valid['value'].median()),
             'best_value': float(best_row['value']),
             'best_transform': best_row['transform_label'],
+            'best_transform_type': best_row['transform_type'],
         })
 
     by_variable = pd.DataFrame(summary_rows)
@@ -3705,9 +3706,242 @@ def _plot_transform_heatmap(pivot, title, is_delta=False, is_win_rate=False,
     return fig
 
 
+_TRANSFORM_COLORS = {
+    'level': '#1f77b4',
+    'diff': '#ff7f0e',
+    'pct': '#2ca02c',
+    'rank_diff': '#d62728',
+}
+_TRANSFORM_Y_OFFSETS = {
+    'level': -0.22,
+    'diff': -0.07,
+    'pct': 0.07,
+    'rank_diff': 0.22,
+}
+
+
+def _period_marker_size(period):
+    """Adapte la taille du point selon l'horizon (plus grand = horizon plus long)."""
+    size_map = {0: 9, 1: 7, 3: 10, 6: 13, 12: 16}
+    return size_map.get(int(period), 11)
+
+
+def plot_transformation_scatter(metrics_source, metric='robust_score',
+                                period_id='total', vs_baseline=True,
+                                width=1050, height=None, show_plot=True):
+    """Vue globale en scatter : toutes les variables brutes x toutes les transformations.
+
+    - Axe Y : variables brutes triées par potentiel décroissant.
+    - Axe X : valeur du metric (ou Delta vs Baseline).
+    - Couleur : type de transformation (level, diff, pct, rank_diff).
+    - Taille du point : horizon de transformation (1, 3, 6, 12 mois).
+    """
+    summary = (
+        metrics_source
+        if isinstance(metrics_source, dict) and 'by_variable' in metrics_source
+        else summarize_transformations(
+            metrics_source, metric=metric, period_id=period_id, vs_baseline=vs_baseline,
+        )
+    )
+    data = summary['data'].dropna(subset=['value']).copy()
+    by_var = summary['by_variable']
+    base_val = summary['baseline_value']
+    is_delta = bool(vs_baseline and pd.notna(base_val))
+
+    if data.empty or by_var.empty:
+        fig = go.Figure()
+        fig.update_layout(
+            title=f'Vue globale scatter | {metric} ({period_id}) - aucune donnée',
+            width=width,
+            height=height or 450,
+            template='plotly_white',
+        )
+        if show_plot:
+            fig.show()
+        return fig
+
+    # Place les variables les plus prometteuses en haut du graphique.
+    ordered_vars = by_var['base_variable'].tolist()
+    y_positions = {var: len(ordered_vars) - 1 - idx for idx, var in enumerate(ordered_vars)}
+
+    fig = go.Figure()
+    present_types = [t for t in _TRANSFORM_TYPE_ORDER if t in set(data['transform_type'])]
+    extra_types = [t for t in data['transform_type'].unique() if t not in present_types]
+
+    for ttype in [*present_types, *extra_types]:
+        sub = data.loc[data['transform_type'].eq(ttype)]
+        if sub.empty:
+            continue
+        offset = _TRANSFORM_Y_OFFSETS.get(ttype, 0.0)
+        y_vals = [y_positions[v] + offset for v in sub['base_variable']]
+        sizes = [_period_marker_size(p) for p in sub['transform_period']]
+        customdata = np.column_stack([
+            sub['test_name'].astype(str).to_numpy(),
+            sub['base_variable'].astype(str).to_numpy(),
+            sub['transform_period'].astype(int).to_numpy(),
+            sub[metric].to_numpy(dtype=float),
+        ])
+        fig.add_trace(go.Scatter(
+            x=sub['value'].to_numpy(dtype=float),
+            y=y_vals,
+            mode='markers',
+            name=ttype,
+            marker=dict(
+                color=_TRANSFORM_COLORS.get(ttype, '#7f7f7f'),
+                size=sizes,
+                opacity=0.85,
+                line=dict(width=1, color='white'),
+            ),
+            customdata=customdata,
+            hovertemplate=(
+                '<b>%{customdata[0]}</b><br>'
+                'Variable : %{customdata[1]}<br>'
+                f'Type : {ttype} | Period : %{{customdata[2]}}m<br>'
+                f'{metric} : %{{customdata[3]:.4f}}<br>'
+                'Valeur affichée : %{x:.4f}<extra></extra>'
+            ),
+        ))
+
+    # Ligne verticale de référence pour la Baseline.
+    if pd.notna(base_val):
+        ref_x = 0.0 if is_delta else base_val
+        ref_label = f'Baseline (0)' if is_delta else f'Baseline ({base_val:.4f})'
+        fig.add_vline(
+            x=ref_x,
+            line_dash='dash',
+            line_color='black',
+            annotation_text=ref_label,
+            annotation_position='top right',
+        )
+
+    # Lignes horizontales discrètes pour séparer visuellement chaque variable brute.
+    for pos in range(len(ordered_vars) - 1):
+        fig.add_hline(y=pos + 0.5, line_color='rgba(0,0,0,0.08)', line_width=1)
+
+    auto_height = max(460, min(1150, 140 + 36 * len(ordered_vars)))
+    mode_label = 'Delta vs Baseline' if is_delta else 'Valeur absolue'
+    fig.update_layout(
+        title=(
+            f'Vue globale : Variables x Transformations | {metric} ({mode_label}, {period_id})'
+            '<br><sup>Couleur = type de transformation | Taille = horizon (1, 3, 6, 12m)</sup>'
+        ),
+        xaxis_title=f'{metric} ({mode_label})',
+        yaxis=dict(
+            tickmode='array',
+            tickvals=list(range(len(ordered_vars))),
+            ticktext=list(reversed(ordered_vars)),
+            range=[-0.6, len(ordered_vars) - 0.4],
+            tickfont=dict(size=10),
+        ),
+        width=width,
+        height=height or auto_height,
+        template='plotly_white',
+        legend=dict(
+            title=dict(text='Transformation type'),
+            orientation='h',
+            yanchor='bottom',
+            y=1.01,
+            xanchor='right',
+            x=1.0,
+        ),
+        margin=dict(l=220, r=40, t=105, b=60),
+    )
+    if show_plot:
+        fig.show()
+    return fig
+
+
+def plot_variable_potential_scatter(metrics_source, metric='robust_score',
+                                    period_id='total', vs_baseline=True,
+                                    width=960, height=580, show_plot=True):
+    """Scatter 2D par variable brute : robustesse (% > Baseline) vs potentiel moyen."""
+    summary = (
+        metrics_source
+        if isinstance(metrics_source, dict) and 'by_variable' in metrics_source
+        else summarize_transformations(
+            metrics_source, metric=metric, period_id=period_id, vs_baseline=vs_baseline,
+        )
+    )
+    by_var = summary['by_variable'].dropna(subset=['mean_value']).copy()
+    base_val = summary['baseline_value']
+    is_delta = bool(vs_baseline and pd.notna(base_val))
+
+    if by_var.empty:
+        fig = go.Figure()
+        fig.update_layout(
+            title=f'Robustesse vs Potentiel | {metric} ({period_id}) - aucune donnée',
+            width=width,
+            height=height,
+            template='plotly_white',
+        )
+        if show_plot:
+            fig.show()
+        return fig
+
+    fig = go.Figure()
+    for ttype in [*_TRANSFORM_TYPE_ORDER, *[
+        t for t in by_var['best_transform_type'].unique()
+        if t not in _TRANSFORM_TYPE_ORDER
+    ]]:
+        sub = by_var.loc[by_var['best_transform_type'].eq(ttype)]
+        if sub.empty:
+            continue
+        customdata = np.column_stack([
+            sub['base_variable'].astype(str).to_numpy(),
+            sub['best_transform'].astype(str).to_numpy(),
+            sub['best_value'].to_numpy(dtype=float),
+            sub['n_transforms'].astype(int).to_numpy(),
+        ])
+        fig.add_trace(go.Scatter(
+            x=sub['beat_baseline_pct'].to_numpy(dtype=float),
+            y=sub['mean_value'].to_numpy(dtype=float),
+            mode='markers+text',
+            name=f'Meilleur : {ttype}',
+            text=sub['base_variable'].astype(str),
+            textposition='top center',
+            textfont=dict(size=9),
+            marker=dict(
+                color=_TRANSFORM_COLORS.get(ttype, '#7f7f7f'),
+                size=12,
+                opacity=0.85,
+                line=dict(width=1, color='white'),
+            ),
+            customdata=customdata,
+            hovertemplate=(
+                '<b>%{customdata[0]}</b><br>'
+                'Win rate vs Baseline : %{x:.1f}%<br>'
+                'Moyenne : %{y:.4f}<br>'
+                'Meilleure transformation : %{customdata[1]} (%{customdata[2]:.4f})<br>'
+                'Nb transformations : %{customdata[3]}<extra></extra>'
+            ),
+        ))
+
+    fig.add_vline(x=50.0, line_dash='dot', line_color='grey')
+    if pd.notna(base_val):
+        fig.add_hline(y=0.0 if is_delta else base_val, line_dash='dash', line_color='black')
+
+    mode_label = 'Delta vs Baseline' if is_delta else 'Valeur absolue'
+    fig.update_layout(
+        title=(
+            f'Robustesse vs Potentiel par variable brute | {metric} ({mode_label}, {period_id})'
+            '<br><sup>Couleur = type de la meilleure transformation | Zone haut-droite = robuste et performant</sup>'
+        ),
+        xaxis_title='Robustesse : % de transformations battant la Baseline',
+        yaxis_title=f'Potentiel moyen : {metric} ({mode_label})',
+        width=width,
+        height=height,
+        template='plotly_white',
+        legend=dict(orientation='h', yanchor='bottom', y=1.01, xanchor='right', x=1.0),
+        margin=dict(l=70, r=40, t=105, b=60),
+    )
+    if show_plot:
+        fig.show()
+    return fig
+
+
 def launch_transformation_dashboard(export_dir=None, results=None, metrics_df=None,
-                                    width=820, height=400):
-    """Affiche dans Jupyter un panneau interactif period x type par variable et metric."""
+                                    width=980, height=460):
+    """Affiche dans Jupyter un panneau interactif global (scatter + heatmap) par variable et metric."""
     import ipywidgets as widgets
     from IPython.display import clear_output, display
 
@@ -3734,13 +3968,15 @@ def launch_transformation_dashboard(export_dir=None, results=None, metrics_df=No
         v for v in df['base_variable'].dropna().unique() if v != 'Baseline'
     )
     var_options = [
-        'ALL (moyenne)',
-        'ALL (mediane)',
-        'ALL (win rate % vs Baseline)',
+        'ALL (scatter : variables x transforms)',
+        'ALL (scatter : robustesse vs potentiel)',
+        'ALL (heatmap : moyenne)',
+        'ALL (heatmap : mediane)',
+        'ALL (heatmap : win rate % vs Baseline)',
         *base_variables,
     ]
 
-    w_var = widgets.Dropdown(options=var_options, value=var_options[0], description='Variable :')
+    w_var = widgets.Dropdown(options=var_options, value=var_options[0], description='Vue :')
     w_metric = widgets.Dropdown(options=available_metrics, value=available_metrics[0], description='Metric :')
     w_period = widgets.Dropdown(options=available_periods, value=default_period, description='Regime :')
     w_delta = widgets.Checkbox(value=True, description='Delta vs Baseline')
@@ -3760,7 +3996,29 @@ def launch_transformation_dashboard(export_dir=None, results=None, metrics_df=No
             mode_label = 'Delta vs Baseline' if w_delta.value and pd.notna(base_val) else 'Valeur absolue'
 
             selected_var = w_var.value
-            if selected_var == 'ALL (moyenne)':
+            if selected_var == 'ALL (scatter : variables x transforms)':
+                fig = plot_transformation_scatter(
+                    summary,
+                    metric=w_metric.value,
+                    period_id=w_period.value,
+                    vs_baseline=w_delta.value,
+                    width=max(width, 980),
+                    height=None,
+                    show_plot=False,
+                )
+                table_to_show = summary['by_variable']
+            elif selected_var == 'ALL (scatter : robustesse vs potentiel)':
+                fig = plot_variable_potential_scatter(
+                    summary,
+                    metric=w_metric.value,
+                    period_id=w_period.value,
+                    vs_baseline=w_delta.value,
+                    width=max(width, 940),
+                    height=max(height, 560),
+                    show_plot=False,
+                )
+                table_to_show = summary['by_variable']
+            elif selected_var == 'ALL (heatmap : moyenne)':
                 pivot = summary['grid_mean']
                 title = f'Moyenne globale | {w_metric.value} ({mode_label}, {w_period.value}) | Baseline={base_text}'
                 fig = _plot_transform_heatmap(
@@ -3768,7 +4026,7 @@ def launch_transformation_dashboard(export_dir=None, results=None, metrics_df=No
                     lower_is_better=summary['lower_is_better'], width=width, height=height,
                 )
                 table_to_show = summary['by_variable']
-            elif selected_var == 'ALL (mediane)':
+            elif selected_var == 'ALL (heatmap : mediane)':
                 pivot = summary['grid_median']
                 title = f'Médiane globale | {w_metric.value} ({mode_label}, {w_period.value}) | Baseline={base_text}'
                 fig = _plot_transform_heatmap(
@@ -3776,7 +4034,7 @@ def launch_transformation_dashboard(export_dir=None, results=None, metrics_df=No
                     lower_is_better=summary['lower_is_better'], width=width, height=height,
                 )
                 table_to_show = summary['by_variable']
-            elif selected_var == 'ALL (win rate % vs Baseline)':
+            elif selected_var == 'ALL (heatmap : win rate % vs Baseline)':
                 pivot = summary['grid_win_rate']
                 title = f'Win rate vs Baseline (%) | {w_metric.value} ({w_period.value}) | Baseline={base_text}'
                 fig = _plot_transform_heatmap(

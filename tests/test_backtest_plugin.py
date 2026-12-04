@@ -1761,6 +1761,26 @@ class TestAnalyseTransformationsEtCorrelations(unittest.TestCase):
         self.assertAlmostEqual(dd_summary['grid_win_rate'].loc['diff', 3], 100.0)
         self.assertAlmostEqual(dd_summary['grid_win_rate'].loc['pct', 12], 0.0)
 
+        # Vérifie les deux figures scatter globales (variables x transforms + robustesse vs potentiel).
+        fig_global = func.plot_transformation_scatter(
+            metrics_df, metric='robust_score', period_id='total', vs_baseline=True, show_plot=False,
+        )
+        trace_names = {trace.name for trace in fig_global.data}
+        self.assertSetEqual(trace_names, {'level', 'diff', 'pct', 'rank_diff'})
+        self.assertEqual(
+            list(fig_global.layout.yaxis.ticktext),
+            ['DVD Yield FY1', 'CFO Ratio'],
+        )
+
+        fig_potential = func.plot_variable_potential_scatter(
+            metrics_df, metric='robust_score', period_id='total', vs_baseline=True, show_plot=False,
+        )
+        self.assertGreaterEqual(len(fig_potential.data), 1)
+        all_labels = [
+            label for trace in fig_potential.data for label in trace.text
+        ]
+        self.assertSetEqual(set(all_labels), {'DVD Yield FY1', 'CFO Ratio'})
+
     def test_correlation_relative_returns_benchmark_et_baseline(self):
         dates = pd.bdate_range('2020-01-02', '2021-12-31')
         t = np.arange(len(dates), dtype=float)
