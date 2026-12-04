@@ -3477,3 +3477,600 @@ def export_and_plot_comparisons(
             height=height,
         )
     return comparisons_by_period, figures
+
+
+# ==============================================================================
+# Analyse des transformations (period x type) et corrélation des relative returns
+# ==============================================================================
+
+_TRANSFORM_PATTERN = re.compile(
+    r'^(?P<base>.+?)__(?P<ttype>pct|diff|rank_diff)_(?P<period>\d+)$'
+)
+_TRANSFORM_TYPE_ORDER = ('level', 'diff', 'pct', 'rank_diff')
+_LOWER_IS_BETTER_METRICS = {
+    'top_max_drawdown',
+    'active_max_drawdown',
+    'top_tracking_error',
+    'tracking_error_annualized',
+    'top_annualized_volatility',
+}
+_DASHBOARD_METRIC_CANDIDATES = (
+    'robust_score',
+    'active_cagr',
+    'top_worst_cagr',
+    'top_information_ratio',
+    'top_sharpe_ratio',
+    'top_sortino_ratio',
+    'top_bench_ratio',
+    'top_worst_ratio',
+    'top_cagr',
+    'top_max_drawdown',
+    'active_max_drawdown',
+    'top_tracking_error',
+)
+
+
+def parse_transformation_table(metrics_source):
+    """Ajoute base_variable, transform_type et transform_period depuis test_name."""
+    if isinstance(metrics_source, (str, Path)):
+        metrics_df = pd.read_csv(metrics_source)
+    elif isinstance(metrics_source, pd.DataFrame):
+        metrics_df = metrics_source.copy()
+    else:
+        raise TypeError('metrics_source doit être un DataFrame ou un chemin CSV.')
+
+    if 'test_name' not in metrics_df.columns:
+        raise KeyError("La colonne 'test_name' est absente de la table de métriques.")
+
+    bases = []
+    types = []
+    periods = []
+    for raw_name in metrics_df['test_name'].astype(str):
+        if raw_name == 'Baseline':
+            bases.append('Baseline')
+            types.append('baseline')
+            periods.append(0)
+            continue
+        match = _TRANSFORM_PATTERN.match(raw_name)
+        if match:
+            bases.append(match.group('base'))
+            types.append(match.group('ttype'))
+            periods.append(int(match.group('period')))
+        else:
+            bases.append(raw_name)
+            types.append('level')
+            periods.append(0)
+
+    metrics_df['base_variable'] = bases
+    metrics_df['transform_type'] = types
+    metrics_df['transform_period'] = periods
+    return metrics_df
+
+
+def _ordered_transform_pivot(frame, value_col, aggfunc='mean'):
+    """Crée une grille propre transform_type x transform_period."""
+    pivot = frame.pivot_table(
+        index='transform_type',
+        columns='transform_period',
+        values=value_col,
+        aggfunc=aggfunc,
+    )
+    row_order = [t for t in _TRANSFORM_TYPE_ORDER if t in pivot.index]
+    extra_rows = [t for t in pivot.index if t not in row_order]
+    pivot = pivot.reindex(index=[*row_order, *extra_rows])
+    return pivot.reindex(columns=sorted(pivot.columns))
+
+
+def summarize_transformations(metrics_source, metric='robust_score',
+                              period_id='total', vs_baseline=True):
+    """Calcule les matrices period x type et la robustesse par variable brute."""
+    df = parse_transformation_table(metrics_source)
+    if metric not in df.columns:
+        raise KeyError(f'Metric introuvable : {metric}')
+
+    if 'period_id' in df.columns:
+        sub = df.loc[df['period_id'].astype(str).eq(str(period_id))].copy()
+    else:
+        sub = df.copy()
+    if sub.empty:
+        raise ValueError(f'Aucune donnée trouvée pour la période {period_id}.')
+
+    sub[metric] = pd.to_numeric(sub[metric], errors='coerce')
+    lower_is_better = metric in _LOWER_IS_BETTER_METRICS
+
+    base_rows = sub.loc[sub['test_name'].eq('Baseline'), metric].dropna()
+    baseline_value = float(base_rows.iloc[0]) if not base_rows.empty else float('nan')
+    candidates = sub.loc[~sub['test_name'].eq('Baseline')].copy()
+
+    if vs_baseline and pd.notna(baseline_value):
+        candidates['value'] = candidates[metric] - baseline_value
+    else:
+        candidates['value'] = candidates[metric]
+
+    if pd.notna(baseline_value):
+        if lower_is_better:
+            candidates['beat_baseline'] = (candidates[metric] < baseline_value).astype(float)
+        else:
+            candidates['beat_baseline'] = (candidates[metric] > baseline_value).astype(float)
+    else:
+        candidates['beat_baseline'] = np.nan
+
+    candidates['transform_label'] = [
+        'level' if t == 'level' else f'{t}_{p}'
+        for t, p in zip(candidates['transform_type'], candidates['transform_period'])
+    ]
+
+    grid_mean = _ordered_transform_pivot(candidates, 'value', aggfunc='mean')
+    grid_median = _ordered_transform_pivot(candidates, 'value', aggfunc='median')
+    grid_win_rate = _ordered_transform_pivot(
+        candidates.assign(win_pct=candidates['beat_baseline'] * 100.0),
+        'win_pct',
+        aggfunc='mean',
+    )
+
+    # Synthèse de robustesse par variable brute (nb de transformations gagnantes).
+    summary_rows = []
+    for base_var, grp in candidates.groupby('base_variable'):
+        valid = grp.dropna(subset=['value'])
+        if valid.empty:
+            continue
+        best_idx = valid[metric].idxmin() if lower_is_better else valid[metric].idxmax()
+        best_row = valid.loc[best_idx]
+        win_pct = (
+            float(valid['beat_baseline'].mean() * 100.0)
+            if valid['beat_baseline'].notna().any() else float('nan')
+        )
+        summary_rows.append({
+            'base_variable': base_var,
+            'n_transforms': int(len(valid)),
+            'beat_baseline_pct': round(win_pct, 1) if pd.notna(win_pct) else float('nan'),
+            'mean_value': float(valid['value'].mean()),
+            'median_value': float(valid['value'].median()),
+            'best_value': float(best_row['value']),
+            'best_transform': best_row['transform_label'],
+        })
+
+    by_variable = pd.DataFrame(summary_rows)
+    if not by_variable.empty:
+        by_variable = by_variable.sort_values(
+            by=['beat_baseline_pct', 'mean_value'],
+            ascending=[False, lower_is_better],
+            na_position='last',
+        ).reset_index(drop=True)
+
+    return {
+        'data': candidates,
+        'baseline_value': baseline_value,
+        'lower_is_better': lower_is_better,
+        'grid_mean': grid_mean,
+        'grid_median': grid_median,
+        'grid_win_rate': grid_win_rate,
+        'by_variable': by_variable,
+    }
+
+
+def _resolve_metrics_for_dashboard(export_dir=None, results=None, metrics_df=None):
+    """Charge la table de métriques depuis un DataFrame, la mémoire ou un export."""
+    if metrics_df is not None:
+        return parse_transformation_table(metrics_df)
+    metrics = _comparison_metrics(results=results, export_dir=export_dir)
+    if metrics.empty:
+        raise ValueError(
+            'Aucune table de métriques disponible. Indiquez export_dir, results ou metrics_df.'
+        )
+    return parse_transformation_table(metrics)
+
+
+def _plot_transform_heatmap(pivot, title, is_delta=False, is_win_rate=False,
+                            lower_is_better=False, width=820, height=400):
+    """Construit une heatmap Plotly lisible pour transform_type x transform_period."""
+    if pivot.empty:
+        fig = go.Figure()
+        fig.update_layout(title=f'{title} (aucune donnée)', width=width, height=height)
+        return fig
+
+    if is_win_rate:
+        colorscale = 'Blues'
+        zmid = None
+        text_fmt = pivot.apply(lambda col: col.map(lambda v: '' if pd.isna(v) else f'{v:.1f}%'))
+    elif is_delta:
+        colorscale = 'RdBu_r' if lower_is_better else 'RdBu'
+        zmid = 0.0
+        text_fmt = pivot.apply(lambda col: col.map(lambda v: '' if pd.isna(v) else f'{v:+.4f}'))
+    else:
+        colorscale = 'Viridis_r' if lower_is_better else 'Viridis'
+        zmid = None
+        text_fmt = pivot.apply(lambda col: col.map(lambda v: '' if pd.isna(v) else f'{v:.4f}'))
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=pivot.to_numpy(dtype=float),
+            x=[str(col) for col in pivot.columns],
+            y=[str(idx) for idx in pivot.index],
+            text=text_fmt.to_numpy(),
+            texttemplate='%{text}',
+            colorscale=colorscale,
+            zmid=zmid,
+            hovertemplate='Type=%{y}<br>Period=%{x}<br>Valeur=%{z:.4f}<extra></extra>',
+        )
+    )
+    fig.update_layout(
+        title=title,
+        xaxis_title='Transformation period (mois, 0 = level)',
+        yaxis_title='Transformation type',
+        width=width,
+        height=height,
+        template='plotly_white',
+    )
+    return fig
+
+
+def launch_transformation_dashboard(export_dir=None, results=None, metrics_df=None,
+                                    width=820, height=400):
+    """Affiche dans Jupyter un panneau interactif period x type par variable et metric."""
+    import ipywidgets as widgets
+    from IPython.display import clear_output, display
+
+    df = _resolve_metrics_for_dashboard(
+        export_dir=export_dir, results=results, metrics_df=metrics_df,
+    )
+    available_metrics = [
+        col for col in _DASHBOARD_METRIC_CANDIDATES if col in df.columns
+    ]
+    if not available_metrics:
+        available_metrics = [
+            col for col in df.columns if pd.api.types.is_numeric_dtype(df[col])
+        ]
+
+    # Garde uniquement les périodes valides (hors 'all' redondant avec 'total').
+    raw_periods = (
+        df['period_id'].dropna().astype(str).unique().tolist()
+        if 'period_id' in df.columns else ['total']
+    )
+    available_periods = [p for p in raw_periods if p != 'all'] or ['total']
+    default_period = 'total' if 'total' in available_periods else available_periods[0]
+
+    base_variables = sorted(
+        v for v in df['base_variable'].dropna().unique() if v != 'Baseline'
+    )
+    var_options = [
+        'ALL (moyenne)',
+        'ALL (mediane)',
+        'ALL (win rate % vs Baseline)',
+        *base_variables,
+    ]
+
+    w_var = widgets.Dropdown(options=var_options, value=var_options[0], description='Variable :')
+    w_metric = widgets.Dropdown(options=available_metrics, value=available_metrics[0], description='Metric :')
+    w_period = widgets.Dropdown(options=available_periods, value=default_period, description='Regime :')
+    w_delta = widgets.Checkbox(value=True, description='Delta vs Baseline')
+    output = widgets.Output()
+
+    def _render(*_):
+        with output:
+            clear_output(wait=True)
+            summary = summarize_transformations(
+                df,
+                metric=w_metric.value,
+                period_id=w_period.value,
+                vs_baseline=w_delta.value,
+            )
+            base_val = summary['baseline_value']
+            base_text = f'{base_val:.4f}' if pd.notna(base_val) else 'n.d.'
+            mode_label = 'Delta vs Baseline' if w_delta.value and pd.notna(base_val) else 'Valeur absolue'
+
+            selected_var = w_var.value
+            if selected_var == 'ALL (moyenne)':
+                pivot = summary['grid_mean']
+                title = f'Moyenne globale | {w_metric.value} ({mode_label}, {w_period.value}) | Baseline={base_text}'
+                fig = _plot_transform_heatmap(
+                    pivot, title, is_delta=w_delta.value and pd.notna(base_val),
+                    lower_is_better=summary['lower_is_better'], width=width, height=height,
+                )
+                table_to_show = summary['by_variable']
+            elif selected_var == 'ALL (mediane)':
+                pivot = summary['grid_median']
+                title = f'Médiane globale | {w_metric.value} ({mode_label}, {w_period.value}) | Baseline={base_text}'
+                fig = _plot_transform_heatmap(
+                    pivot, title, is_delta=w_delta.value and pd.notna(base_val),
+                    lower_is_better=summary['lower_is_better'], width=width, height=height,
+                )
+                table_to_show = summary['by_variable']
+            elif selected_var == 'ALL (win rate % vs Baseline)':
+                pivot = summary['grid_win_rate']
+                title = f'Win rate vs Baseline (%) | {w_metric.value} ({w_period.value}) | Baseline={base_text}'
+                fig = _plot_transform_heatmap(
+                    pivot, title, is_win_rate=True, width=width, height=height,
+                )
+                table_to_show = summary['by_variable']
+            else:
+                var_data = summary['data'].loc[summary['data']['base_variable'].eq(selected_var)]
+                pivot = _ordered_transform_pivot(var_data, 'value', aggfunc='mean')
+                title = f'{selected_var} | {w_metric.value} ({mode_label}, {w_period.value}) | Baseline={base_text}'
+                fig = _plot_transform_heatmap(
+                    pivot, title, is_delta=w_delta.value and pd.notna(base_val),
+                    lower_is_better=summary['lower_is_better'], width=width, height=height,
+                )
+                detail_cols = [
+                    c for c in (
+                        'test_name', 'transform_type', 'transform_period',
+                        w_metric.value, 'value', 'active_cagr', 'top_information_ratio',
+                    )
+                    if c in var_data.columns
+                ]
+                detail_cols = list(dict.fromkeys(detail_cols))
+                table_to_show = var_data[detail_cols].sort_values(
+                    by=w_metric.value,
+                    ascending=summary['lower_is_better'],
+                ).reset_index(drop=True)
+
+            fig.show()
+            display(table_to_show)
+
+    for widget in (w_var, w_metric, w_period, w_delta):
+        widget.observe(_render, names='value')
+
+    controls = widgets.VBox([
+        widgets.HBox([w_var, w_metric]),
+        widgets.HBox([w_period, w_delta]),
+    ])
+    display(controls, output)
+    _render()
+    return {'controls': controls, 'output': output}
+
+
+def calculate_relative_returns(results=None, export_dir=None, reference='benchmark',
+                               freq='monthly', start_date=None, end_date=None,
+                               candidates=None, portfolio='Top'):
+    """Calcule les rendements relatifs par rapport au Benchmark ou à la Baseline.
+
+    - ``reference='benchmark'`` : rendement de ``Top / Bench`` (alpha actif global).
+    - ``reference='baseline'`` : rendement de ``Top / Baseline_Top`` (alpha incrémental pur).
+    - ``freq`` : ``'monthly'`` (fin de mois) ou ``'daily'``.
+    """
+    reference_key = str(reference).strip().lower()
+    if reference_key not in ('benchmark', 'baseline'):
+        raise ValueError("reference doit être 'benchmark' ou 'baseline'.")
+    freq_key = str(freq).strip().lower()
+    if freq_key not in ('daily', 'monthly'):
+        raise ValueError("freq doit être 'daily' ou 'monthly'.")
+
+    sources = _collect_performance_sources(results=results, export_dir=export_dir)
+    portfolio_series = {}
+    bench_series = None
+
+    for test_path, source in sources.items():
+        perf = source['performance']
+        if portfolio not in perf.columns:
+            continue
+        label = str(source.get('test_name') or test_path)
+        if label in portfolio_series:
+            label = str(test_path)
+        portfolio_series[label] = pd.to_numeric(perf[portfolio], errors='coerce')
+        if bench_series is None and 'Bench' in perf.columns:
+            bench_series = pd.to_numeric(perf['Bench'], errors='coerce')
+
+    if not portfolio_series:
+        raise ValueError(f'Aucune série disponible pour le portefeuille {portfolio}.')
+
+    curves = pd.DataFrame(portfolio_series).sort_index()
+    curves.index = pd.to_datetime(curves.index)
+    if start_date is not None:
+        curves = curves.loc[curves.index >= pd.Timestamp(start_date)]
+    if end_date is not None:
+        curves = curves.loc[curves.index <= pd.Timestamp(end_date)]
+
+    if reference_key == 'benchmark':
+        if bench_series is None:
+            raise KeyError("Colonne 'Bench' absente des performances.")
+        ref_curve = bench_series.reindex(curves.index).replace(0, np.nan)
+    else:
+        if 'Baseline' not in curves.columns:
+            raise KeyError(
+                "Le test 'Baseline' est requis pour calculer les rendements relatifs vs Baseline."
+            )
+        ref_curve = curves['Baseline'].replace(0, np.nan)
+
+    selected_cols = list(curves.columns)
+    if candidates is not None:
+        wanted = [str(c) for c in candidates]
+        selected_cols = [c for c in wanted if c in curves.columns]
+    if reference_key == 'baseline':
+        # Retire Baseline (Baseline / Baseline = 1 constant -> corrélation NaN).
+        selected_cols = [c for c in selected_cols if c != 'Baseline']
+
+    if len(selected_cols) < 2:
+        raise ValueError('Au moins deux séries valides sont nécessaires pour une corrélation.')
+
+    relative_wealth = curves[selected_cols].div(ref_curve, axis=0)
+    if freq_key == 'monthly':
+        relative_wealth = relative_wealth.resample('ME').last()
+
+    relative_returns = relative_wealth.pct_change(fill_method=None).dropna(how='all')
+    return relative_returns
+
+
+def calculate_relative_return_correlation(results=None, export_dir=None,
+                                          method='spearman', reference='benchmark',
+                                          freq='monthly', start_date=None,
+                                          end_date=None, candidates=None,
+                                          portfolio='Top'):
+    """Calcule la matrice de corrélation (Spearman ou Pearson) des relative returns."""
+    method_key = str(method).strip().lower()
+    if method_key not in ('pearson', 'spearman'):
+        raise ValueError("method doit être 'pearson' ou 'spearman'.")
+
+    relative_returns = calculate_relative_returns(
+        results=results,
+        export_dir=export_dir,
+        reference=reference,
+        freq=freq,
+        start_date=start_date,
+        end_date=end_date,
+        candidates=candidates,
+        portfolio=portfolio,
+    )
+    corr_matrix = relative_returns.corr(method=method_key)
+
+    # Liste les paires uniques triées par |corrélation| décroissante.
+    pair_rows = []
+    cols = list(corr_matrix.columns)
+    for i in range(len(cols)):
+        for j in range(i + 1, len(cols)):
+            val = corr_matrix.iloc[i, j]
+            if pd.isna(val):
+                continue
+            pair_rows.append({
+                'signal_a': cols[i],
+                'signal_b': cols[j],
+                'correlation': float(val),
+                'abs_correlation': float(abs(val)),
+            })
+    pairs = pd.DataFrame(
+        pair_rows,
+        columns=['signal_a', 'signal_b', 'correlation', 'abs_correlation'],
+    )
+    if not pairs.empty:
+        pairs = pairs.sort_values('abs_correlation', ascending=False).reset_index(drop=True)
+
+    return {
+        'relative_returns': relative_returns,
+        'correlation': corr_matrix,
+        'pairs': pairs,
+    }
+
+
+def plot_correlation_heatmap(corr_matrix, title='Corrélation des relative returns',
+                             width=920, height=760, show_plot=True):
+    """Trace une heatmap symétrique (RdBu_r centrée en 0) d'une matrice de corrélation."""
+    if not isinstance(corr_matrix, pd.DataFrame) or corr_matrix.empty:
+        raise ValueError('La matrice de corrélation est vide.')
+
+    show_text = len(corr_matrix.columns) <= 22
+    text_values = (
+        corr_matrix.apply(lambda col: col.map(lambda v: '' if pd.isna(v) else f'{v:.2f}')).to_numpy()
+        if show_text else None
+    )
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=corr_matrix.to_numpy(dtype=float),
+            x=[str(c) for c in corr_matrix.columns],
+            y=[str(i) for i in corr_matrix.index],
+            text=text_values,
+            texttemplate='%{text}' if show_text else None,
+            textfont=dict(size=9),
+            colorscale='RdBu_r',
+            zmin=-1.0,
+            zmax=1.0,
+            zmid=0.0,
+            hovertemplate='X=%{x}<br>Y=%{y}<br>Corr=%{z:.3f}<extra></extra>',
+        )
+    )
+    fig.update_layout(
+        title=title,
+        width=width,
+        height=height,
+        template='plotly_white',
+        xaxis=dict(tickangle=45, tickfont=dict(size=9)),
+        yaxis=dict(autorange='reversed', tickfont=dict(size=9)),
+        margin=dict(l=180, b=160, t=80, r=40),
+    )
+    if show_plot:
+        fig.show()
+    return fig
+
+
+def launch_correlation_dashboard(export_dir=None, results=None, default_top_n=12,
+                                 width=920, height=760):
+    """Affiche dans Jupyter un panneau interactif de corrélation des relative returns."""
+    import ipywidgets as widgets
+    from IPython.display import clear_output, display
+
+    metrics_df = _resolve_metrics_for_dashboard(export_dir=export_dir, results=results)
+    sources = _collect_performance_sources(results=results, export_dir=export_dir)
+    perf_index = _combined_performance_index(sources)
+    periods = _comparison_period_definitions(metrics_df, performance_index=perf_index)
+    period_map = {p['id']: p for p in periods}
+
+    available_metrics = [
+        col for col in _DASHBOARD_METRIC_CANDIDATES if col in metrics_df.columns
+    ]
+    base_variables = sorted(
+        v for v in metrics_df['base_variable'].dropna().unique() if v != 'Baseline'
+    )
+    has_baseline = 'Baseline' in set(metrics_df['test_name'].astype(str))
+    ref_options = ['benchmark', 'baseline'] if has_baseline else ['benchmark']
+
+    max_slider = max(2, min(30, len(sources)))
+    init_n = max(2, min(int(default_top_n), max_slider))
+
+    w_method = widgets.Dropdown(options=['spearman', 'pearson'], value='spearman', description='Method :')
+    w_ref = widgets.Dropdown(options=ref_options, value='benchmark', description='Reference :')
+    w_freq = widgets.Dropdown(options=['monthly', 'daily'], value='monthly', description='Freq :')
+    w_period = widgets.Dropdown(options=list(period_map), value='total', description='Regime :')
+    w_sort = widgets.Dropdown(options=available_metrics, value=available_metrics[0], description='Top par :')
+    w_var = widgets.Dropdown(options=['ALL (Top N)', *base_variables], value='ALL (Top N)', description='Variable :')
+    w_top_n = widgets.IntSlider(value=init_n, min=2, max=max_slider, step=1, description='Top N :')
+    output = widgets.Output()
+
+    def _render(*_):
+        with output:
+            clear_output(wait=True)
+            period_info = period_map[w_period.value]
+            sub = metrics_df.loc[metrics_df['period_id'].astype(str).eq(w_period.value)].copy()
+            if w_ref.value == 'baseline':
+                sub = sub.loc[~sub['test_name'].eq('Baseline')]
+
+            if w_var.value != 'ALL (Top N)':
+                sub = sub.loc[sub['base_variable'].eq(w_var.value)]
+                selected = sub['test_name'].astype(str).drop_duplicates().tolist()
+            else:
+                asc = w_sort.value in _LOWER_IS_BETTER_METRICS
+                sub = sub.sort_values(by=w_sort.value, ascending=asc, na_position='last')
+                selected = sub['test_name'].astype(str).drop_duplicates().head(w_top_n.value).tolist()
+
+            if len(selected) < 2:
+                print('Moins de 2 séries disponibles pour cette sélection.')
+                return
+
+            corr_res = calculate_relative_return_correlation(
+                results=results,
+                export_dir=export_dir,
+                method=w_method.value,
+                reference=w_ref.value,
+                freq=w_freq.value,
+                start_date=period_info.get('start'),
+                end_date=period_info.get('end'),
+                candidates=selected,
+            )
+            ref_label = 'Benchmark' if w_ref.value == 'benchmark' else 'Baseline (incrémental pur)'
+            title = (
+                f'Corrélation {w_method.value.title()} ({w_freq.value}) '
+                f'| vs {ref_label} | {period_info["label"]}'
+            )
+            plot_correlation_heatmap(
+                corr_res['correlation'],
+                title=title,
+                width=width,
+                height=height,
+                show_plot=True,
+            )
+
+            pairs = corr_res['pairs']
+            if not pairs.empty:
+                print('Paires les plus corrélées (redondance potentielle) :')
+                display(pairs.head(10))
+                print('Paires les moins corrélées (complémentarité potentielle) :')
+                display(pairs.sort_values('abs_correlation', ascending=True).head(10).reset_index(drop=True))
+
+    for widget in (w_method, w_ref, w_freq, w_period, w_sort, w_var, w_top_n):
+        widget.observe(_render, names='value')
+
+    controls = widgets.VBox([
+        widgets.HBox([w_method, w_ref, w_freq]),
+        widgets.HBox([w_period, w_sort, w_var]),
+        w_top_n,
+    ])
+    display(controls, output)
+    _render()
+    return {'controls': controls, 'output': output}

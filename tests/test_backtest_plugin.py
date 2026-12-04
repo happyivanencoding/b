@@ -1722,5 +1722,121 @@ class TestTrainTestRegimes(unittest.TestCase):
         self.assertEqual(result['figure'].layout.height, 480)
 
 
+class TestAnalyseTransformationsEtCorrelations(unittest.TestCase):
+    """Vérifie la décomposition period x type et les corrélations de relative returns."""
+
+    def test_parse_et_synthese_transformations_delta_et_win_rate(self):
+        metrics_df = pd.DataFrame([
+            {'period_id': 'total', 'test_name': 'Baseline', 'robust_score': 0.50, 'top_max_drawdown': 0.20},
+            {'period_id': 'total', 'test_name': 'DVD Yield FY1', 'robust_score': 0.60, 'top_max_drawdown': 0.18},
+            {'period_id': 'total', 'test_name': 'DVD Yield FY1__diff_3', 'robust_score': 0.80, 'top_max_drawdown': 0.15},
+            {'period_id': 'total', 'test_name': 'DVD Yield FY1__pct_12', 'robust_score': 0.40, 'top_max_drawdown': 0.25},
+            {'period_id': 'total', 'test_name': 'CFO Ratio__rank_diff_6', 'robust_score': 0.70, 'top_max_drawdown': 0.19},
+        ])
+
+        parsed = func.parse_transformation_table(metrics_df)
+        row_diff3 = parsed.loc[parsed['test_name'].eq('DVD Yield FY1__diff_3')].iloc[0]
+        self.assertEqual(row_diff3['base_variable'], 'DVD Yield FY1')
+        self.assertEqual(row_diff3['transform_type'], 'diff')
+        self.assertEqual(row_diff3['transform_period'], 3)
+
+        summary = func.summarize_transformations(
+            metrics_df, metric='robust_score', period_id='total', vs_baseline=True,
+        )
+        self.assertAlmostEqual(summary['baseline_value'], 0.50)
+        self.assertAlmostEqual(summary['grid_mean'].loc['diff', 3], 0.30)
+        self.assertAlmostEqual(summary['grid_win_rate'].loc['diff', 3], 100.0)
+        self.assertAlmostEqual(summary['grid_win_rate'].loc['pct', 12], 0.0)
+
+        by_var = summary['by_variable'].set_index('base_variable')
+        self.assertEqual(by_var.loc['DVD Yield FY1', 'n_transforms'], 3)
+        self.assertAlmostEqual(by_var.loc['DVD Yield FY1', 'beat_baseline_pct'], 66.7)
+        self.assertEqual(by_var.loc['DVD Yield FY1', 'best_transform'], 'diff_3')
+
+        # Pour un drawdown (lower is better), 0.15 < 0.20 doit battre la Baseline.
+        dd_summary = func.summarize_transformations(
+            metrics_df, metric='top_max_drawdown', period_id='total', vs_baseline=True,
+        )
+        self.assertTrue(dd_summary['lower_is_better'])
+        self.assertAlmostEqual(dd_summary['grid_win_rate'].loc['diff', 3], 100.0)
+        self.assertAlmostEqual(dd_summary['grid_win_rate'].loc['pct', 12], 0.0)
+
+    def test_correlation_relative_returns_benchmark_et_baseline(self):
+        dates = pd.bdate_range('2020-01-02', '2021-12-31')
+        t = np.arange(len(dates), dtype=float)
+        bench = pd.Series(100.0 * np.cumprod(1 + 0.0002 + 0.002 * np.sin(t / 15)), index=dates)
+        # Baseline ajoute un alpha propre par rapport au benchmark.
+        base_alpha = np.cumprod(1 + 0.0001 + 0.0015 * np.cos(t / 10))
+        baseline_top = bench * base_alpha
+        # Signal_Pos et Signal_Neg ont des alphas incrémentaux exactement opposés par rapport à Baseline.
+        inc_wave = 0.0012 * np.sin(t / 7)
+        sig_pos_top = baseline_top * np.cumprod(1 + inc_wave)
+        sig_neg_top = baseline_top * np.cumprod(1 - inc_wave)
+        sig_same_top = baseline_top * np.cumprod(1 + 1.5 * inc_wave)
+
+        def _make_res(name, top_series, score):
+            return {
+                'figure': None,
+                'metadata': {'test_name': name, 'metric': name},
+                'performance': pd.DataFrame({
+                    'Top': top_series,
+                    'Worst': bench * 0.98,
+                    'Bench': bench,
+                }, index=dates),
+                'robust_score': score,
+            }
+
+        batch = {
+            'screen': pd.DataFrame(),
+            'results': {
+                'Baseline': _make_res('Baseline', baseline_top, 0.4),
+                'Sig_Pos__diff_3': _make_res('Sig_Pos__diff_3', sig_pos_top, 0.8),
+                'Sig_Same__diff_6': _make_res('Sig_Same__diff_6', sig_same_top, 0.7),
+                'Sig_Neg__pct_3': _make_res('Sig_Neg__pct_3', sig_neg_top, 0.6),
+            },
+        }
+
+        # 1. Corrélation vs Benchmark (daily, pearson & spearman)
+        res_bench = func.calculate_relative_return_correlation(
+            results={'incremental': batch},
+            method='spearman',
+            reference='benchmark',
+            freq='monthly',
+        )
+        self.assertIn('Baseline', res_bench['correlation'].columns)
+        self.assertFalse(res_bench['pairs'].empty)
+
+        # 2. Corrélation vs Baseline (incrémental pur : Baseline est retiré, Pos vs Neg ~ -1, Pos vs Same ~ +1)
+        res_base = func.calculate_relative_return_correlation(
+            results={'incremental': batch},
+            method='pearson',
+            reference='baseline',
+            freq='daily',
+        )
+        corr_base = res_base['correlation']
+        self.assertNotIn('Baseline', corr_base.columns)
+        self.assertGreater(corr_base.loc['Sig_Pos__diff_3', 'Sig_Same__diff_6'], 0.99)
+        self.assertLess(corr_base.loc['Sig_Pos__diff_3', 'Sig_Neg__pct_3'], -0.99)
+
+        # 3. Heatmap + smoke test des deux dashboards depuis un export disque
+        fig = func.plot_correlation_heatmap(corr_base, show_plot=False)
+        self.assertEqual(fig.data[0].zmin, -1.0)
+        self.assertEqual(fig.data[0].zmax, 1.0)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            export_out = func.export_backtest_results(
+                results={'incremental': batch},
+                output_dir=tmp_dir,
+                export_name='CORR_DASH',
+                export_html=False,
+                export_png=False,
+            )
+            with patch('plotly.graph_objects.Figure.show'), patch('IPython.display.display'):
+                dash1 = func.launch_transformation_dashboard(export_dir=export_out['export_dir'])
+                dash2 = func.launch_correlation_dashboard(export_dir=export_out['export_dir'])
+            self.assertIn('controls', dash1)
+            self.assertIn('controls', dash2)
+
+
 if __name__ == '__main__':
     unittest.main()
